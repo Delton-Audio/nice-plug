@@ -434,6 +434,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         // This is used to allow the plugin to restore preset data from its editor, see the comment
         // on `Self::updated_state_sender`
         let (updated_state_sender, updated_state_receiver) = channel::bounded(0);
+        // On Apple targets std boxes a pthread mutex on its first lock. Lock this channel's mutex
+        // here, off the audio thread, so the `try_recv()` at the end of every process call never
+        // allocates (Delton DEFECTS 400). Nothing has been sent yet, so this returns `Empty`.
+        let _ = updated_state_receiver.try_recv();
 
         // This is a mapping from the parameter IDs specified by the plugin to pointers to those
         // parameters. These pointers are assumed to be safe to dereference as long as

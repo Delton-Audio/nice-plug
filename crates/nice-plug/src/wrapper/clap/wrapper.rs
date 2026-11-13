@@ -603,6 +603,10 @@ impl<P: ClapPlugin> Wrapper<P> {
         // This is used to allow the plugin to restore preset data from its editor, see the comment
         // on `Self::updated_state_sender`
         let (updated_state_sender, updated_state_receiver) = channel::bounded(0);
+        // On Apple targets std boxes a pthread mutex on its first lock. Lock this channel's mutex
+        // here, off the audio thread, so the `try_recv()` at the end of every process call never
+        // allocates (Delton DEFECTS 400). Nothing has been sent yet, so this returns `Empty`.
+        let _ = updated_state_receiver.try_recv();
 
         let plugin_descriptor: Box<PluginDescriptor> =
             Box::new(PluginDescriptor::for_plugin::<P>());
@@ -2508,9 +2512,8 @@ impl<P: ClapPlugin> Wrapper<P> {
             // We'll restore that here on the audio thread to prevent changing the values during the
             // process call and also to prevent inconsistent state when the host also wants to load
             // plugin state.
-            // FIXME: Zero capacity channels allocate on receiving, find a better alternative that
-            //        doesn't do that
-            let updated_state = permit_alloc(|| wrapper.updated_state_receiver.try_recv());
+            // No allocation: the channel's mutex was locked once when the wrapper was built.
+            let updated_state = wrapper.updated_state_receiver.try_recv();
             if let Ok(mut state) = updated_state {
                 wrapper.set_state_inner(&mut state);
 

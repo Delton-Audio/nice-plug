@@ -1859,9 +1859,8 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
             // We'll restore that here on the audio thread to prevent changing the values during the
             // process call and also to prevent inconsistent state when the host also wants to load
             // plugin state.
-            // FIXME: Zero capacity channels allocate on receiving, find a better alternative that
-            //        doesn't do that
-            let updated_state = permit_alloc(|| self.inner.updated_state_receiver.try_recv());
+            // No allocation: the channel's mutex was locked once when the wrapper was built.
+            let updated_state = self.inner.updated_state_receiver.try_recv();
             if let Ok(mut state) = updated_state {
                 self.inner.set_state_inner(&mut state);
 
