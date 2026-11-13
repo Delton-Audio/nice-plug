@@ -31,6 +31,7 @@ use objc2::{msg_send, sel};
 use parking_lot::Mutex;
 
 use super::convert::four_cc;
+use super::image_class;
 use super::sys::*;
 use super::view_names::{build_hash, bundle_dir_of, class_name, macho_uuid};
 use super::wrapper::{EditorSlot, Task, Wrapper};
@@ -231,6 +232,40 @@ fn register_factory<P: AuPlugin>(name: &CStr) -> Option<&'static AnyClass> {
         return None;
     };
     let protocol = cocoa_ui_protocol();
+    if let Some(class) = image_class::register(name, superclass) {
+        let mutable = class as *const AnyClass as *mut AnyClass;
+        let interface: extern "C-unwind" fn(&AnyObject, Sel) -> u32 = interface_version;
+        let view: extern "C-unwind" fn(&AnyObject, Sel, *mut c_void, CGSize) -> *mut AnyObject =
+            ui_view_for_audio_unit::<P>;
+        // SAFETY: `class` was just registered from this image's static memory and has no methods yet;
+        // each function's signature matches its selector's Objective-C signature, as the type strings
+        // say (`uiViewForAudioUnit:withSize:` takes an `AudioUnit` pointer and a `CGSize`).
+        unsafe {
+            objc2::ffi::class_addMethod(
+                mutable,
+                sel!(interfaceVersion),
+                std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel) -> u32, objc2::runtime::Imp>(
+                    interface,
+                ),
+                c"I@:".as_ptr(),
+            );
+            objc2::ffi::class_addMethod(
+                mutable,
+                sel!(uiViewForAudioUnit:withSize:),
+                std::mem::transmute::<
+                    extern "C-unwind" fn(&AnyObject, Sel, *mut c_void, CGSize) -> *mut AnyObject,
+                    objc2::runtime::Imp,
+                >(view),
+                c"@@:^v{CGSize=dd}".as_ptr(),
+            );
+            if let Some(protocol) = protocol {
+                objc2::ffi::class_addProtocol(mutable, protocol);
+            }
+        }
+        return Some(class);
+    }
+    // This image's one static class is taken (a second plugin type in one binary, as in a test
+    // binary): a runtime class, which `NSClassFromString` finds but `-[NSBundle classNamed:]` does not.
     let Some(mut builder) = ClassBuilder::new(name, superclass) else {
         return AnyClass::get(name);
     };

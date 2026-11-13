@@ -28,6 +28,9 @@ pub(crate) mod sys;
 // DELTON FORK DELTA: au-2
 #[cfg(all(target_os = "macos", feature = "editor"))]
 pub(crate) mod view;
+// DELTON FORK DELTA: au-view-static-1
+#[cfg(all(target_os = "macos", feature = "editor"))]
+pub(crate) mod image_class;
 #[cfg(target_os = "macos")]
 pub(crate) mod wrapper;
 
