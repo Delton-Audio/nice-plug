@@ -92,6 +92,15 @@ impl GuiContext {
     pub fn request_restart(&self) {
         self.inner.request_restart();
     }
+
+    // DELTON FORK DELTA: GuiContext::mark_state_dirty
+    /// Tell the host that plugin state it cannot see has changed, so it marks the project as
+    /// having unsaved changes. Parameter edits do not need this, the host already sees those. Use
+    /// it for anything else the plugin saves: custom state, a loaded file, a curve. Call it from
+    /// the main (GUI) thread. A host that does not support it ignores the call.
+    pub fn mark_state_dirty(&self) {
+        self.inner.mark_state_dirty();
+    }
 }
 
 /// Callbacks the plugin can make when the user interacts with its GUI such as updating parameter
@@ -147,6 +156,13 @@ pub trait GuiContextInner: Send + Sync + 'static {
 
     /// Request the plugin to be restarted.
     fn request_restart(&self);
+
+    // DELTON FORK DELTA: GuiContext::mark_state_dirty
+    /// Tell the host that plugin state it cannot see (anything that is not a parameter) has
+    /// changed, so it marks the project as having unsaved changes. Main (GUI) thread only. A host
+    /// that does not support it ignores the call, and so does a wrapper for a format that has no
+    /// equivalent, which is what this default does.
+    fn mark_state_dirty(&self) {}
 }
 
 /// An way to run background tasks from the plugin's GUI, equivalent to the

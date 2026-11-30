@@ -41,7 +41,7 @@ use clap_sys::ext::render::{
     CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render,
     clap_plugin_render_mode,
 };
-use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
+use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
 use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_plugin_tail};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
 use clap_sys::ext::track_info::CLAP_EXT_TRACK_INFO;
@@ -232,6 +232,10 @@ pub struct Wrapper<P: ClapPlugin> {
 
     clap_plugin_params: clap_plugin_params,
     host_params: AtomicRefCell<Option<ClapPtr<clap_host_params>>>,
+
+    // DELTON FORK DELTA: GuiContext::mark_state_dirty
+    /// The host's `clap_host_state`, for [`Self::mark_state_dirty()`].
+    host_state: AtomicRefCell<Option<ClapPtr<clap_host_state>>>,
     // These fields are exactly the same as their VST3 wrapper counterparts.
     //
     /// The keys from `param_map` in a stable order.
@@ -819,6 +823,8 @@ impl<P: ClapPlugin> Wrapper<P> {
                 flush: Some(Self::ext_params_flush),
             },
             host_params: AtomicRefCell::new(None),
+            // DELTON FORK DELTA: GuiContext::mark_state_dirty
+            host_state: AtomicRefCell::new(None),
             param_hashes,
             param_by_hash,
             param_id_by_hash,
@@ -1864,6 +1870,18 @@ impl<P: ClapPlugin> Wrapper<P> {
         unsafe_clap_call! { &*self.host_callback=>request_restart(&*self.host_callback) };
     }
 
+    // DELTON FORK DELTA: GuiContext::mark_state_dirty
+    /// Tell the host that state it cannot see has changed, so it marks the project as having
+    /// unsaved changes. `clap_host_state.mark_dirty()` is a main thread call, which `GuiContext`
+    /// calls are by contract. Does nothing if the host has no `clap_host_state`.
+    pub fn mark_state_dirty(&self) {
+        if let Some(host_state) = &*self.host_state.borrow()
+            && host_state.mark_dirty.is_some()
+        {
+            unsafe_clap_call! { host_state=>mark_dirty(&*self.host_callback) };
+        }
+    }
+
     unsafe extern "C" fn init(plugin: *const clap_plugin) -> bool {
         check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data });
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
@@ -1887,6 +1905,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                 query_host_extension::<clap_host_latency>(&wrapper.host_callback, CLAP_EXT_LATENCY);
             *wrapper.host_params.borrow_mut() =
                 query_host_extension::<clap_host_params>(&wrapper.host_callback, CLAP_EXT_PARAMS);
+            // DELTON FORK DELTA: GuiContext::mark_state_dirty
+            *wrapper.host_state.borrow_mut() =
+                query_host_extension::<clap_host_state>(&wrapper.host_callback, CLAP_EXT_STATE);
             *wrapper.host_voice_info.borrow_mut() = query_host_extension::<clap_host_voice_info>(
                 &wrapper.host_callback,
                 CLAP_EXT_VOICE_INFO,

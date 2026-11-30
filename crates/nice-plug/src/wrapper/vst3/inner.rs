@@ -30,8 +30,8 @@ use try_lock::TryLock;
 #[cfg(feature = "editor")]
 use vst3::ComWrapper;
 use vst3::Steinberg::Vst::{
-    IComponentHandler, IComponentHandlerTrait, IEventList, IUnitHandler, IUnitHandlerTrait,
-    RestartFlags_,
+    IComponentHandler, IComponentHandler2, IComponentHandler2Trait, IComponentHandlerTrait,
+    IEventList, IUnitHandler, IUnitHandlerTrait, RestartFlags_,
 };
 use vst3::Steinberg::{kInvalidArgument, kResultOk, tresult};
 use vst3::{ComPtr, ComRef};
@@ -1097,6 +1097,21 @@ impl<P: Vst3Plugin> WrapperInner<P> {
     pub fn request_restart(&self) {
         let task_posted = self.schedule_gui(Task::TriggerRestart(RestartFlags_::kLatencyChanged));
         crate::nice_debug_assert!(task_posted, "The task queue is full, dropping task...");
+    }
+
+    // DELTON FORK DELTA: GuiContext::mark_state_dirty
+    /// Tell the host that state it cannot see has changed, so it marks the project as having
+    /// unsaved changes (`IComponentHandler2::setDirty`). Called from the GUI thread, like the
+    /// other `GuiContext` calls. Does nothing without a component handler, or if the handler is
+    /// not an `IComponentHandler2`.
+    pub fn mark_state_dirty(&self) {
+        if let Some(handler) = &*self.component_handler.borrow()
+            && let Some(handler2) = handler.cast::<IComponentHandler2>()
+        {
+            unsafe {
+                handler2.setDirty(1);
+            }
+        }
     }
 
     /// Immediately set the plugin state. Returns `false` if the deserialization failed. The plugin

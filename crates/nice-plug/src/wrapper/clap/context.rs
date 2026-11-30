@@ -679,6 +679,11 @@ impl<P: ClapPlugin> nice_plug_core::context::gui::GuiContextInner for WrapperGui
     fn request_restart(&self) {
         self.wrapper.upgrade().unwrap().request_restart();
     }
+
+    // DELTON FORK DELTA: GuiContext::mark_state_dirty
+    fn mark_state_dirty(&self) {
+        self.wrapper.upgrade().unwrap().mark_state_dirty();
+    }
 }
 
 /// A remote control section. The plugin can fill this with information for one or more pages.
