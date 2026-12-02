@@ -60,6 +60,10 @@ struct PackageConfig {
 /// The macOS bundle identifier and version a caller wants written to `Info.plist`.
 #[derive(Debug, Clone, Default)]
 pub struct BundleInfo {
+    // DELTON FORK DELTA (hdsp-3b-2)
+    /// The bundle's file name (`<name>.clap`, `<name>.vst3`, ...), before `bundler.toml`'s `name`
+    /// and the package name.
+    pub name: Option<String>,
     pub identifier: Option<String>,
     pub version: Option<String>,
     // DELTON FORK DELTA (au-3)
@@ -86,6 +90,15 @@ pub struct AuComponentInfo {
 
 // DELTON FORK DELTA: the version the plist used to hardcode.
 const DEFAULT_BUNDLE_VERSION: &str = "1.0.0";
+
+// DELTON FORK DELTA (hdsp-3b-2): the bundle's file name: caller, then `bundler.toml`, then the
+// package name (the same precedence as the identifier).
+fn resolve_bundle_name(package: &str, info: &BundleInfo, config: Option<&PackageConfig>) -> String {
+    info.name
+        .clone()
+        .or_else(|| config.and_then(|c| c.name.clone()))
+        .unwrap_or_else(|| package.to_string())
+}
 
 // DELTON FORK DELTA: resolve the identifier and version: caller, then `bundler.toml`, then default.
 fn resolve_bundle_identity(
@@ -550,10 +563,8 @@ fn bundle_binary(
 ) -> Result<()> {
     let bundle_home_dir = bundle_home(target_dir);
     let package_config = load_bundler_config()?.and_then(|c| c.get(package).cloned());
-    let bundle_name = match package_config.as_ref().and_then(|c| c.name.clone()) {
-        Some(name) => name,
-        None => package.to_string(),
-    };
+    // DELTON FORK DELTA (hdsp-3b-2)
+    let bundle_name = resolve_bundle_name(package, info, package_config.as_ref());
     let (bundle_identifier, bundle_version) =
         resolve_bundle_identity(package, info, package_config.as_ref());
 
@@ -621,10 +632,8 @@ fn bundle_plugin(
 ) -> Result<()> {
     let bundle_home_dir = bundle_home(target_dir);
     let package_config = load_bundler_config()?.and_then(|c| c.get(package).cloned());
-    let bundle_name = match package_config.as_ref().and_then(|c| c.name.clone()) {
-        Some(name) => name,
-        None => package.to_string(),
-    };
+    // DELTON FORK DELTA (hdsp-3b-2)
+    let bundle_name = resolve_bundle_name(package, info, package_config.as_ref());
     let (bundle_identifier, bundle_version) =
         resolve_bundle_identity(package, info, package_config.as_ref());
 
@@ -1298,6 +1307,7 @@ mod tests {
             au_tags: None,
         };
         let caller = BundleInfo {
+            name: None,
             identifier: Some("com.caller.id".into()),
             version: Some("4.0.0".into()),
             au: None,
@@ -1311,6 +1321,7 @@ mod tests {
             ("com.toml.id".to_string(), "3.0.0".to_string())
         );
         let partial = BundleInfo {
+            name: None,
             identifier: Some("com.caller.id".into()),
             version: None,
             au: None,
@@ -1323,6 +1334,35 @@ mod tests {
             resolve_bundle_identity("p", &BundleInfo::default(), None),
             ("com.nice-plug.p".to_string(), "1.0.0".to_string())
         );
+    }
+
+    // DELTON FORK DELTA (hdsp-3b-2)
+    #[test]
+    fn the_bundle_name_is_caller_then_toml_then_package() {
+        let config = PackageConfig {
+            name: Some("Toml Name".into()),
+            bundle_identifier: None,
+            version: None,
+            au_type: None,
+            au_subtype: None,
+            au_manufacturer: None,
+            au_name: None,
+            au_description: None,
+            au_tags: None,
+        };
+        let caller = BundleInfo {
+            name: Some("Caller Name (hot)".into()),
+            ..BundleInfo::default()
+        };
+        assert_eq!(
+            resolve_bundle_name("p", &caller, Some(&config)),
+            "Caller Name (hot)"
+        );
+        assert_eq!(
+            resolve_bundle_name("p", &BundleInfo::default(), Some(&config)),
+            "Toml Name"
+        );
+        assert_eq!(resolve_bundle_name("p", &BundleInfo::default(), None), "p");
     }
 
     #[test]
