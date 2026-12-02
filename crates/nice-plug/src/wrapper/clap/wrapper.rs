@@ -28,6 +28,10 @@ use clap_sys::ext::note_ports::{
     CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI, clap_note_port_info,
     clap_plugin_note_ports,
 };
+// DELTON FORK DELTA: keylab-1
+use clap_sys::ext::note_name::{
+    CLAP_EXT_NOTE_NAME, clap_host_note_name, clap_note_name, clap_plugin_note_name,
+};
 use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_BYPASS, CLAP_PARAM_IS_HIDDEN,
     CLAP_PARAM_IS_MODULATABLE, CLAP_PARAM_IS_MODULATABLE_PER_NOTE_ID, CLAP_PARAM_IS_READONLY,
@@ -85,6 +89,8 @@ use clap_sys::factory::preset_discovery::{
 };
 use nice_plug_core::host_presets::HostPresets;
 use nice_plug_core::midi::{Channel, Key, MidiConfig, NoteEvent, PluginNoteEvent, VoiceID};
+// DELTON FORK DELTA: keylab-1
+use nice_plug_core::note_names::{NoteName, NoteNames};
 use nice_plug_core::params::internals::ParamPtr;
 use nice_plug_core::params::{ParamFlags, Params};
 use nice_plug_core::plugin::{Plugin, PluginState, ProcessStatus, TaskExecutor};
@@ -230,6 +236,17 @@ pub struct Wrapper<P: ClapPlugin> {
 
     clap_plugin_note_ports: clap_plugin_note_ports,
 
+    /// `clap.note-name`, answered only when the plugin gave a [`NoteNames`].
+    // DELTON FORK DELTA: keylab-1
+    clap_plugin_note_name: clap_plugin_note_name,
+    host_note_name: AtomicRefCell<Option<ClapPtr<clap_host_note_name>>>,
+    /// The plugin's key names, asked for once after [`HostNotices`] were attached.
+    // DELTON FORK DELTA: keylab-1
+    note_names: AtomicRefCell<Option<Arc<dyn NoteNames>>>,
+    /// The names as `count` last read them, so `get` answers from the same list. Main thread only.
+    // DELTON FORK DELTA: keylab-1
+    note_names_read: Mutex<Vec<NoteName>>,
+
     clap_plugin_params: clap_plugin_params,
     host_params: AtomicRefCell<Option<ClapPtr<clap_host_params>>>,
 
@@ -319,6 +336,10 @@ pub struct Wrapper<P: ClapPlugin> {
     /// taken by the `RescanParamValues` task, so a burst of notices posts one task.
     // DELTON FORK DELTA: hpre-1
     param_values_notice: NoticeFlag,
+    /// Raised by the plugin's [`HostNotices`] when its key names changed; taken by the
+    /// `NoteNamesChanged` task, so a burst of notices posts one task.
+    // DELTON FORK DELTA: keylab-1
+    note_names_notice: NoticeFlag,
     /// The ID of the main thread. In practice this is the ID of the thread that created this
     /// object. If the host supports the thread check extension (and
     /// [`host_thread_check`][Self::host_thread_check] thus contains a value), then that extension
@@ -354,6 +375,9 @@ pub enum Task<P: Plugin> {
     /// Tell the host the plugin loaded this preset file itself (`clap_host_preset_load.loaded`).
     // DELTON FORK DELTA: hpre-2
     PresetLoaded(PathBuf),
+    /// Tell the host the plugin's key names changed (`clap_host_note_name.changed`).
+    // DELTON FORK DELTA: keylab-1
+    NoteNamesChanged,
 }
 
 /// The CLAP end of the plugin's [`HostNotices`]: raises the wrapper's flag, and the call that
@@ -393,6 +417,19 @@ impl<P: ClapPlugin> HostNoticeSink for ClapHostNotices<P> {
     // DELTON FORK DELTA: hpre-3
     fn program_list_changed(&self) {
         // CLAP has no program list; its preset browser re-indexes the preset files itself.
+    }
+
+    // DELTON FORK DELTA: keylab-1
+    fn note_names_changed(&self) {
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+
+        // `post_gui`: legal from the audio thread, and the host runs `changed` on its main thread
+        if wrapper.note_names_notice.raise() && !wrapper.post_gui(Task::NoteNamesChanged) {
+            // The task queue is full: clear the flag so the next notice tries again
+            wrapper.note_names_notice.take();
+        }
     }
 }
 
@@ -592,6 +629,16 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
                     crate::nice_warn!("Host does not support the preset-load extension");
                 }
             },
+            // DELTON FORK DELTA: keylab-1
+            Task::NoteNamesChanged => {
+                // Take the flag before the host asks again, so a change that lands after this
+                // posts a new task
+                self.note_names_notice.take();
+                if let Some(host_note_name) = &*self.host_note_name.borrow() {
+                    crate::nice_debug_assert!(is_gui_thread);
+                    unsafe_clap_call! { host_note_name=>changed(&*self.host_callback) };
+                }
+            }
         };
     }
 }
@@ -840,6 +887,15 @@ impl<P: ClapPlugin> Wrapper<P> {
             clap_plugin_preset_load: clap_plugin_preset_load {
                 from_location: Some(Self::ext_preset_load_from_location),
             },
+
+            // DELTON FORK DELTA: keylab-1
+            clap_plugin_note_name: clap_plugin_note_name {
+                count: Some(Self::ext_note_name_count),
+                get: Some(Self::ext_note_name_get),
+            },
+            host_note_name: AtomicRefCell::new(None),
+            note_names: AtomicRefCell::new(None),
+            note_names_read: Mutex::new(Vec::new()),
             host_preset_load: AtomicRefCell::new(None),
             host_presets: AtomicRefCell::new(None),
 
@@ -890,6 +946,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
             tasks: ArrayQueue::new(TASK_QUEUE_CAPACITY),
             param_values_notice: NoticeFlag::default(),
+            note_names_notice: NoticeFlag::default(),
             main_thread_id: thread::current().id(),
             // Initialized later as it needs a reference to the wrapper for the executor
             background_thread: AtomicRefCell::new(None),
@@ -914,6 +971,8 @@ impl<P: ClapPlugin> Wrapper<P> {
         // Ask for the presets once and keep them, so a host load never locks the plugin.
         // DELTON FORK DELTA: hpre-2
         *wrapper.host_presets.borrow_mut() = wrapper.plugin.try_lock().unwrap().host_presets();
+        // DELTON FORK DELTA: keylab-1
+        *wrapper.note_names.borrow_mut() = wrapper.plugin.try_lock().unwrap().note_names();
 
         // The `clap_plugin::plugin_data` field needs to point to this wrapper so we can access it
         // from the vtable functions
@@ -1927,6 +1986,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                     CLAP_EXT_PRESET_LOAD_COMPAT,
                 )
             });
+            // DELTON FORK DELTA: keylab-1
+            *wrapper.host_note_name.borrow_mut() = query_host_extension::<clap_host_note_name>(
+                &wrapper.host_callback,
+                CLAP_EXT_NOTE_NAME,
+            );
         }
 
         #[cfg(feature = "editor")]
@@ -2598,6 +2662,14 @@ impl<P: ClapPlugin> Wrapper<P> {
             // Only a plugin that gave a `HostPresets` has presets the host can load
             if wrapper.host_presets.borrow().is_some() {
                 &wrapper.clap_plugin_preset_load as *const _ as *const c_void
+            } else {
+                std::ptr::null()
+            }
+        } else if id == CLAP_EXT_NOTE_NAME {
+            // DELTON FORK DELTA: keylab-1
+            // Only a plugin that gave a `NoteNames` names its keys
+            if wrapper.note_names.borrow().is_some() {
+                &wrapper.clap_plugin_note_name as *const _ as *const c_void
             } else {
                 std::ptr::null()
             }
@@ -3665,6 +3737,45 @@ impl<P: ClapPlugin> Wrapper<P> {
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
 
         wrapper.remote_control_pages.len() as u32
+    }
+
+    /// Reads the plugin's key names into `note_names_read`, which `get` answers from.
+    // DELTON FORK DELTA: keylab-1
+    unsafe extern "C" fn ext_note_name_count(plugin: *const clap_plugin) -> u32 {
+        check_null_ptr!(0, plugin, unsafe { (*plugin).plugin_data });
+        let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
+
+        let Some(source) = wrapper.note_names.borrow().clone() else {
+            return 0;
+        };
+        // Asked outside the lock: the plugin may send a notice while it answers
+        let mut names = source.note_names();
+        names.retain(|n| n.key <= 127 && n.channel.is_none_or(|c| c <= 15));
+        let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
+        *wrapper.note_names_read.lock() = names;
+        count
+    }
+
+    // DELTON FORK DELTA: keylab-1
+    unsafe extern "C" fn ext_note_name_get(
+        plugin: *const clap_plugin,
+        index: u32,
+        note_name: *mut clap_note_name,
+    ) -> bool {
+        check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data }, note_name);
+        let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
+
+        let names = wrapper.note_names_read.lock();
+        let Some(name) = names.get(index as usize) else {
+            return false;
+        };
+        let out = unsafe { &mut *note_name };
+        strlcpy(&mut out.name, &name.name);
+        // One note port; -1 is every port, and every channel for a name without one
+        out.port = -1;
+        out.key = i16::from(name.key);
+        out.channel = name.channel.map_or(-1, i16::from);
+        true
     }
 
     unsafe extern "C" fn ext_remote_controls_get(

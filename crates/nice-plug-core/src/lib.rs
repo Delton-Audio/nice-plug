@@ -10,6 +10,8 @@ pub mod host_notices;
 // DELTON FORK DELTA: hpre-2
 pub mod host_presets;
 pub mod midi;
+// DELTON FORK DELTA: keylab-1
+pub mod note_names;
 pub mod params;
 pub mod plugin;
 pub mod util;

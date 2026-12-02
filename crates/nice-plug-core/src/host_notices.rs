@@ -30,6 +30,13 @@ pub trait HostNoticeSink: Send + Sync {
     /// list tells the host to re-read it. A format with none makes this an explicit no-op.
     // DELTON FORK DELTA: hpre-3
     fn program_list_changed(&self);
+
+    /// The plugin's key names changed (see
+    /// [`NoteNames`][crate::note_names::NoteNames]): the host asks for them again. Every wrapper
+    /// implements it (a format with no key names as an explicit no-op); the default body is only
+    /// for sinks outside this crate (test sinks), which never carry key names.
+    // DELTON FORK DELTA: keylab-1
+    fn note_names_changed(&self) {}
 }
 
 impl HostNotices {
@@ -61,6 +68,16 @@ impl HostNotices {
     // DELTON FORK DELTA: hpre-3
     pub fn program_list_changed(&self) {
         self.sink.program_list_changed();
+    }
+
+    /// The plugin's key names changed (see
+    /// [`Plugin::note_names()`][crate::plugin::Plugin::note_names()]): the host asks for them
+    /// again. Never blocks and allocates nothing, so the audio thread may call it; many calls
+    /// before the host's main thread runs reach the host as one notice. Does nothing once the
+    /// plugin instance is gone, and in formats with no key names.
+    // DELTON FORK DELTA: keylab-1
+    pub fn note_names_changed(&self) {
+        self.sink.note_names_changed();
     }
 }
 

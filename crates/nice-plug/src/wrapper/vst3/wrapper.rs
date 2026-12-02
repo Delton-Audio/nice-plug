@@ -625,6 +625,12 @@ impl<P: Vst3Plugin> Wrapper<P> {
         i32::from(self.inner.has_programs())
     }
 
+    /// 1 when the wrapper has a program list (presets, or key names alone), else 0.
+    // DELTON FORK DELTA: keylab-1
+    fn num_program_lists(&self) -> i32 {
+        i32::from(self.inner.has_program_list())
+    }
+
     /// 48 when the wrapper has the hidden MIDI bank select / program change parameters (hpre-3b),
     /// else 0. They come right after the program parameter.
     fn num_midi_preset_params(&self) -> i32 {
@@ -2034,7 +2040,8 @@ impl<P: Vst3Plugin> IProcessContextRequirementsTrait for Wrapper<P> {
 impl<P: Vst3Plugin> IUnitInfoTrait for Wrapper<P> {
     unsafe fn getUnitCount(&self) -> int32 {
         // DELTON FORK DELTA: hpre-3: the root unit is declared only when it has the program list
-        self.inner.param_units.len() as i32 + self.num_program_params()
+        // DELTON FORK DELTA: keylab-1: which key names alone also give it
+        self.inner.param_units.len() as i32 + self.num_program_lists()
     }
 
     unsafe fn getUnitInfo(&self, unit_index: int32, info: *mut UnitInfo) -> tresult {
@@ -2042,7 +2049,8 @@ impl<P: Vst3Plugin> IUnitInfoTrait for Wrapper<P> {
 
         // DELTON FORK DELTA: hpre-3: with a program list the root unit comes first, carrying it
         let mut unit_index = unit_index;
-        if self.num_program_params() == 1 {
+        // DELTON FORK DELTA: keylab-1: a list for key names alone counts too
+        if self.num_program_lists() == 1 {
             if unit_index == 0 {
                 unsafe { *info = mem::zeroed() };
                 let info = unsafe { &mut *info };
@@ -2077,14 +2085,26 @@ impl<P: Vst3Plugin> IUnitInfoTrait for Wrapper<P> {
 
     unsafe fn getProgramListCount(&self) -> int32 {
         // DELTON FORK DELTA: hpre-3: one list, the plugin's presets, when it has any
-        self.num_program_params()
+        // DELTON FORK DELTA: keylab-1: or one program for the key names alone
+        self.num_program_lists()
     }
 
     unsafe fn getProgramListInfo(&self, list_index: int32, info: *mut ProgramListInfo) -> tresult {
         check_null_ptr!(info);
 
-        if list_index != 0 || !self.inner.has_programs() {
+        if list_index != 0 || !self.inner.has_program_list() {
             return kInvalidArgument;
+        }
+
+        // DELTON FORK DELTA: keylab-1: key names and no presets: a list of one program, so the
+        // pitch names have a program to belong to
+        if !self.inner.has_programs() {
+            unsafe { *info = mem::zeroed() };
+            let info = unsafe { &mut *info };
+            info.id = PROGRAM_LIST_ID;
+            u16strlcpy(&mut info.name, "Programs");
+            info.programCount = 1;
+            return kResultOk;
         }
 
         // The host is asking for the list (it builds its program menu now), so read it again: a
@@ -2108,6 +2128,16 @@ impl<P: Vst3Plugin> IUnitInfoTrait for Wrapper<P> {
         name: *mut String128,
     ) -> tresult {
         check_null_ptr!(name);
+
+        // DELTON FORK DELTA: keylab-1: the one program of a list for key names alone
+        if list_id == PROGRAM_LIST_ID && !self.inner.has_programs() && self.inner.has_program_list()
+        {
+            if program_index != 0 {
+                return kInvalidArgument;
+            }
+            u16strlcpy(unsafe { &mut *name }, "Default");
+            return kResultOk;
+        }
 
         if list_id != PROGRAM_LIST_ID
             || !self.inner.has_programs()
@@ -2135,19 +2165,42 @@ impl<P: Vst3Plugin> IUnitInfoTrait for Wrapper<P> {
         kInvalidArgument
     }
 
-    unsafe fn hasProgramPitchNames(&self, _id: ProgramListID, _index: int32) -> tresult {
-        // TODO: Support note names once someone requests it
-        kInvalidArgument
+    // DELTON FORK DELTA: keylab-1: the plugin's key names, the same for every program
+    unsafe fn hasProgramPitchNames(&self, id: ProgramListID, _index: int32) -> tresult {
+        if id != PROGRAM_LIST_ID {
+            return kInvalidArgument;
+        }
+        // The host asks this before it reads the names, so read them fresh here
+        match self.inner.with_note_names(true, |names| !names.is_empty()) {
+            Some(true) => kResultOk,
+            Some(false) => kResultFalse,
+            None => kInvalidArgument,
+        }
     }
 
+    // DELTON FORK DELTA: keylab-1
     unsafe fn getProgramPitchName(
         &self,
-        _id: ProgramListID,
+        id: ProgramListID,
         _index: int32,
-        _pitch: int16,
-        _name: *mut String128,
+        pitch: int16,
+        name: *mut String128,
     ) -> tresult {
-        kInvalidArgument
+        check_null_ptr!(name);
+
+        if id != PROGRAM_LIST_ID {
+            return kInvalidArgument;
+        }
+        let Ok(key) = u8::try_from(pitch) else {
+            return kResultFalse;
+        };
+        match self.inner.note_name(key) {
+            Some(text) => {
+                u16strlcpy(unsafe { &mut *name }, &text);
+                kResultOk
+            }
+            None => kResultFalse,
+        }
     }
 
     unsafe fn getSelectedUnit(&self) -> UnitID {

@@ -38,6 +38,8 @@ pub use crate::host_notices::{HostNoticeSink, HostNotices};
 // DELTON FORK DELTA: hpre-2
 pub use crate::host_presets::{HostPresets, ProgramList};
 pub use crate::midi::sysex::SysExMessage;
+// DELTON FORK DELTA: keylab-1
+pub use crate::note_names::{NoteName, NoteNames};
 pub use crate::midi::{MidiConfig, NoteEvent, PluginNoteEvent, control_change};
 pub use crate::params::Params;
 pub use crate::params::enums::{Enum, EnumParam};

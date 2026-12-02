@@ -2977,6 +2977,12 @@ impl<P: AuPlugin> HostNoticeSink for AuHostNotices<P> {
     fn program_list_changed(&self) {
         // hpre-4: FactoryPresets
     }
+
+    // DELTON FORK DELTA: keylab-1
+    fn note_names_changed(&self) {
+        // The AU key names property (kMusicDeviceProperty_MIDIXMLNames, a MIDNAM document) is
+        // not answered, so there is nothing to tell the host.
+    }
 }
 
 impl<P: AuPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {

@@ -18,6 +18,7 @@ use crate::{
     host_notices::HostNotices,
     host_presets::HostPresets,
     midi::{MidiConfig, sysex::SysExMessage},
+    note_names::NoteNames,
     params::Params,
 };
 
@@ -236,6 +237,16 @@ pub trait Plugin: Default + Send + 'static {
     /// none.
     // DELTON FORK DELTA: hpre-2
     fn host_presets(&self) -> Option<Arc<dyn HostPresets>> {
+        None
+    }
+
+    /// Names for the plugin's MIDI keys, shown in the host's piano roll (the CLAP `note-name`
+    /// extension, the VST3 program pitch names), if it names any. Asked once by each wrapper that
+    /// uses it, right after [`host_presets()`][Self::host_presets()], and kept: a host query goes
+    /// through the returned handle and never locks the plugin. When the names change, call
+    /// [`HostNotices::note_names_changed()`]. Defaults to none.
+    // DELTON FORK DELTA: keylab-1
+    fn note_names(&self) -> Option<Arc<dyn NoteNames>> {
         None
     }
 

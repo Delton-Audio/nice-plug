@@ -135,6 +135,11 @@ impl HostNoticeSink for NoHostNotices {
     fn program_list_changed(&self) {
         // No host to tell.
     }
+
+    // DELTON FORK DELTA: keylab-1
+    fn note_names_changed(&self) {
+        // No host to tell.
+    }
 }
 
 /// Errors that may arise while initializing the wrapped plugins.

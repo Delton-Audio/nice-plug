@@ -14,6 +14,8 @@ use nice_plug_core::host_notices::{HostNoticeSink, HostNotices};
 // DELTON FORK DELTA: hpre-3
 use nice_plug_core::host_presets::{HostPresets, ProgramList};
 use nice_plug_core::midi::{MidiConfig, PluginNoteEvent};
+// DELTON FORK DELTA: keylab-1
+use nice_plug_core::note_names::{NoteName, NoteNames, name_for_key};
 use nice_plug_core::params::internals::ParamPtr;
 use nice_plug_core::params::{ParamFlags, Params};
 #[cfg(feature = "editor")]
@@ -154,6 +156,18 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     /// Raised when the program list changed, so a burst posts one `ProgramListChanged` task.
     // DELTON FORK DELTA: hpre-3
     pub program_list_notice: NoticeFlag,
+    /// The plugin's key names, asked for once right after [`host_presets`][Self::host_presets].
+    /// With them the wrapper has a program list even without presets, because VST3 hangs pitch
+    /// names on a program list.
+    // DELTON FORK DELTA: keylab-1
+    pub note_names: OnceLock<Arc<dyn NoteNames>>,
+    /// The key names as last read; `None` until the host asks, and again after a change. Main
+    /// thread only.
+    // DELTON FORK DELTA: keylab-1
+    pub note_names_read: Mutex<Option<Vec<NoteName>>>,
+    /// Raised when the key names changed, so a burst posts one `NoteNamesChanged` task.
+    // DELTON FORK DELTA: keylab-1
+    pub note_names_notice: NoticeFlag,
 
     /// Whether the plugin is currently processing audio. In other words, the last state
     /// `IAudioProcessor::setActive()` has been called with.
@@ -275,6 +289,10 @@ pub enum Task<P: Plugin> {
     /// `IUnitHandler::notifyProgramListChange`).
     // DELTON FORK DELTA: hpre-3
     ProgramListChanged,
+    /// The plugin's key names changed: forget the ones read, then tell the host
+    /// (`IUnitHandler::notifyProgramListChange`, which covers pitch names).
+    // DELTON FORK DELTA: keylab-1
+    NoteNamesChanged,
     // Request the editor to be resized according to its current size. Right now there is no way to
     // handle "denied resize" requests yet.
     #[cfg(feature = "editor")]
@@ -421,6 +439,23 @@ impl<P: Vst3Plugin> HostNoticeSink for Vst3HostNotices<P> {
     fn program_list_changed(&self) {
         if let Some(wrapper) = self.wrapper.upgrade() {
             wrapper.post_program_list_changed();
+        }
+    }
+
+    // DELTON FORK DELTA: keylab-1
+    fn note_names_changed(&self) {
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        if wrapper.note_names_notice.raise() {
+            // `post_gui`, never inline: see `param_values_changed()`
+            let posted = match wrapper.event_loop.borrow().as_ref() {
+                Some(event_loop) => event_loop.post_gui(Task::NoteNamesChanged),
+                None => false,
+            };
+            if !posted {
+                wrapper.note_names_notice.take();
+            }
         }
     }
 }
@@ -579,6 +614,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             )),
             program_change_notice: NoticeFlag::default(),
             program_list_notice: NoticeFlag::default(),
+            // DELTON FORK DELTA: keylab-1
+            note_names: OnceLock::new(),
+            note_names_read: Mutex::new(None),
+            note_names_notice: NoticeFlag::default(),
 
             is_processing: AtomicBool::new(false),
             // DELTON FORK DELTA
@@ -659,6 +698,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                 Ordering::Relaxed,
             );
             let _ = wrapper.host_presets.set(host_presets);
+        }
+        // DELTON FORK DELTA: keylab-1
+        if let Some(note_names) = wrapper.plugin.try_lock().unwrap().note_names() {
+            let _ = wrapper.note_names.set(note_names);
         }
 
         // The editor also needs to be initialized later so the Async executor can work.
@@ -748,6 +791,35 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             total_buffer_len: total_buffer_len as u32,
             current_sample_idx: current_sample_idx as u32,
         }
+    }
+
+    /// Whether this wrapper has a program list: for the presets, or for the key names alone (one
+    /// program, "Default", and no program parameter).
+    // DELTON FORK DELTA: keylab-1
+    pub fn has_program_list(&self) -> bool {
+        self.has_programs() || self.note_names.get().is_some()
+    }
+
+    /// The name the host shows for `key`, reading the plugin's key names first when they were not
+    /// read since the last change (or `reread`). `None` without [`NoteNames`] or for an unnamed
+    /// key. Main thread only.
+    // DELTON FORK DELTA: keylab-1
+    pub fn with_note_names<R>(&self, reread: bool, f: impl FnOnce(&[NoteName]) -> R) -> Option<R> {
+        let source = self.note_names.get()?;
+        if !reread && let Some(names) = &*self.note_names_read.lock() {
+            return Some(f(names));
+        }
+        // Read outside the lock: the plugin may send a notice while it answers
+        let fresh = source.note_names();
+        let mut read = self.note_names_read.lock();
+        Some(f(read.insert(fresh)))
+    }
+
+    /// The name the host shows for `key`. See [`with_note_names()`][Self::with_note_names()].
+    // DELTON FORK DELTA: keylab-1
+    pub fn note_name(&self, key: u8) -> Option<String> {
+        self.with_note_names(false, |names| name_for_key(names, key).map(str::to_owned))
+            .flatten()
     }
 
     /// Whether the plugin gave a [`HostPresets`], that is, whether this wrapper has a program list
@@ -1232,6 +1304,18 @@ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
                             unit_handler.notifyProgramListChange(PROGRAM_LIST_ID, -1);
                         }
                     }
+                }
+            }
+            // DELTON FORK DELTA: keylab-1
+            Task::NoteNamesChanged => {
+                self.note_names_notice.take();
+                *self.note_names_read.lock() = None;
+                if let Some(handler) = &*self.component_handler.borrow()
+                    && let Some(unit_handler) = handler.cast::<IUnitHandler>()
+                {
+                    crate::nice_debug_assert!(is_gui_thread);
+                    // A program list change covers its pitch names
+                    unsafe { unit_handler.notifyProgramListChange(PROGRAM_LIST_ID, -1) };
                 }
             }
             Task::TriggerRestart(flags) => match &*self.component_handler.borrow() {
