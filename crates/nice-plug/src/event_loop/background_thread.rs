@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock, Weak};
 use std::thread::{self, JoinHandle};
 
-use super::MainThreadExecutor;
+use super::{LifetimeGate, MainThreadExecutor};
 use crate::util::permit_alloc;
 
 /// See the module's documentation. This is a background thread that can be used to run tasks on.
@@ -20,6 +20,10 @@ pub(crate) struct BackgroundThread<T, E> {
     /// worker thread whenever a task needs to be executed. This allows multiple plugin instances to
     /// share the same worker thread.
     executor: Weak<E>,
+    /// The executor's gate. It travels with every task: the worker enters it before it upgrades the
+    /// executor, so the worker never holds the last strong reference to a closing instance.
+    // DELTON FORK DELTA: npgate-1
+    gate: Arc<LifetimeGate>,
     /// A thread that act as our worker thread. When [`schedule()`][Self::schedule()] is called,
     /// this thread will be woken up to execute the task on the executor. When the last worker
     /// thread handle gets dropped the thread is shut down.
@@ -39,7 +43,8 @@ enum Message<T, E> {
     /// A new task for the event loop to execute along with the executor that should execute the
     /// task. A reference to the executor is sent alongside because multiple plugin instances may
     /// share the same background thread.
-    Task((T, Weak<E>)),
+    // DELTON FORK DELTA: npgate-1: the gate of the executor, entered before it is upgraded
+    Task((T, Weak<E>, Arc<LifetimeGate>)),
     /// Shut down the worker thread. Send when the last reference to the thread is dropped.
     Shutdown,
 }
@@ -49,9 +54,10 @@ where
     T: Send + 'static,
     E: MainThreadExecutor<T> + 'static,
 {
-    pub fn get_or_create(executor: Weak<E>) -> Self {
+    pub fn get_or_create(executor: Weak<E>, gate: Arc<LifetimeGate>) -> Self {
         Self {
             executor,
+            gate,
             // The same worker thread can be shared by multiple instances. Lifecycle management
             // happens through reference counting.
             worker_thread: get_or_create_worker_thread(),
@@ -64,7 +70,11 @@ where
         permit_alloc(|| {
             self.worker_thread
                 .tasks_sender
-                .try_send(Message::Task((task, self.executor.clone())))
+                .try_send(Message::Task((
+                    task,
+                    self.executor.clone(),
+                    self.gate.clone(),
+                )))
                 .is_ok()
         })
     }
@@ -152,17 +162,26 @@ where
 {
     loop {
         match tasks_receiver.recv() {
-            Ok(Message::Task((task, executor))) => match executor.upgrade() {
-                Some(e) => e.execute(task, true),
-                // DELTON FORK DELTA: vst3fix-1 (DEFECTS 180): the worker is shared by every
-                // instance, so a task left behind by a dropped instance is dropped; the thread
-                // keeps serving the others.
-                None => {
-                    nice_trace!(
-                        "Received a task for an executor that is no longer alive, dropping it"
-                    );
+            Ok(Message::Task((task, executor, gate))) => {
+                // DELTON FORK DELTA: npgate-1: the gate is entered before the upgrade and left
+                // after the strong reference is gone (locals drop in reverse order), so a closing
+                // instance is never dropped here. Close waits for this task to finish.
+                let Some(_guard) = gate.enter() else {
+                    nice_trace!("Received a task for a closed instance, dropping it");
+                    continue;
+                };
+                match executor.upgrade() {
+                    Some(e) => e.execute(task, true),
+                    // DELTON FORK DELTA: vst3fix-1 (DEFECTS 180): the worker is shared by every
+                    // instance, so a task left behind by a dropped instance is dropped; the thread
+                    // keeps serving the others.
+                    None => {
+                        nice_trace!(
+                            "Received a task for an executor that is no longer alive, dropping it"
+                        );
+                    }
                 }
-            },
+            }
             Ok(Message::Shutdown) => return,
             Err(err) => {
                 nice_trace!(
@@ -206,8 +225,10 @@ mod tests {
     fn a_dead_instances_task_is_dropped_and_the_worker_keeps_serving_the_others() {
         let live = Arc::new(SharedWorkerExecutor);
         let dead = Arc::new(SharedWorkerExecutor);
-        let live_bg = BackgroundThread::get_or_create(Arc::downgrade(&live));
-        let dead_bg = BackgroundThread::get_or_create(Arc::downgrade(&dead));
+        let live_bg =
+            BackgroundThread::get_or_create(Arc::downgrade(&live), Arc::new(LifetimeGate::new()));
+        let dead_bg =
+            BackgroundThread::get_or_create(Arc::downgrade(&dead), Arc::new(LifetimeGate::new()));
         assert!(Arc::ptr_eq(&live_bg.worker_thread, &dead_bg.worker_thread));
 
         // Hold the worker in a task so the dead instance's task is still queued when it dies
@@ -233,6 +254,7 @@ mod tests {
         let executor = Arc::new(SelfDropExecutor);
         let holder = Arc::new(Mutex::new(Some(BackgroundThread::get_or_create(
             Arc::downgrade(&executor),
+            Arc::new(LifetimeGate::new()),
         ))));
 
         let (done_tx, done_rx) = mpsc::channel();
@@ -250,7 +272,10 @@ mod tests {
         assert_ne!(worker_id, thread::current().id());
 
         // The map's handle is dead now, so this spawns a fresh worker, which runs tasks
-        let fresh = BackgroundThread::get_or_create(Arc::downgrade(&executor));
+        let fresh = BackgroundThread::get_or_create(
+            Arc::downgrade(&executor),
+            Arc::new(LifetimeGate::new()),
+        );
         let (ran_tx, ran_rx) = mpsc::channel();
         assert!(fresh.schedule(Box::new(move || ran_tx.send(()).unwrap())));
         assert_eq!(ran_rx.recv_timeout(TIMEOUT), Ok(()));

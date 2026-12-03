@@ -532,7 +532,8 @@ impl<P: Vst3Plugin> IPlugViewTrait for WrapperView<P> {
             });
 
             struct Vst3HostMainThreadCaller<P: Vst3Plugin> {
-                inner: Weak<WrapperInner<P>>,
+                // DELTON FORK DELTA: npgate-1: called from the editor's own threads
+                inner: crate::event_loop::GatedWeak<WrapperInner<P>>,
             }
 
             impl<P: Vst3Plugin> HostMainThreadCaller for Vst3HostMainThreadCaller<P> {
@@ -551,7 +552,10 @@ impl<P: Vst3Plugin> IPlugViewTrait for WrapperView<P> {
 
             let main_thread_caller: Box<dyn HostMainThreadCaller> =
                 Box::new(Vst3HostMainThreadCaller {
-                    inner: Arc::downgrade(&inner),
+                    inner: crate::event_loop::GatedWeak::new(
+                        Arc::downgrade(&inner),
+                        inner.lifetime_gate.clone(),
+                    ),
                 });
 
             let fallback_scale_factor = self.fallback_scale_factor.load().map(|s| s as f64);

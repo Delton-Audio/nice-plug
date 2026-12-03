@@ -107,7 +107,7 @@ use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 use try_lock::TryLock;
@@ -115,7 +115,9 @@ use try_lock::TryLock;
 use super::context::{WrapperActivateContext, WrapperProcessContext};
 use super::descriptor::PluginDescriptor;
 use super::util::ClapPtr;
-use crate::event_loop::{BackgroundThread, EventLoop, MainThreadExecutor, TASK_QUEUE_CAPACITY};
+use crate::event_loop::{
+    BackgroundThread, EventLoop, GatedWeak, LifetimeGate, MainThreadExecutor, TASK_QUEUE_CAPACITY,
+};
 use crate::util::permit_alloc;
 use crate::wrapper::clap::ClapPlugin;
 use crate::wrapper::clap::context::RemoteControlPages;
@@ -289,7 +291,10 @@ pub struct Wrapper<P: ClapPlugin> {
     ///      in the same order, right?
     output_parameter_events: ArrayQueue<OutputParamEvent>,
 
-    host_thread_check: AtomicRefCell<Option<ClapPtr<clap_host_thread_check>>>,
+    /// Set once by `init`. A `OnceLock`, not a cell: `is_main_thread()` is called from any thread,
+    /// and a post can arrive between `create` and `init`; a reader never excludes the writer.
+    // DELTON FORK DELTA: npgate-1
+    host_thread_check: OnceLock<ClapPtr<clap_host_thread_check>>,
 
     /// `clap.preset-load`, answered only when the plugin gave a [`HostPresets`].
     // DELTON FORK DELTA: hpre-2
@@ -332,6 +337,10 @@ pub struct Wrapper<P: ClapPlugin> {
     /// [`on_main_thread()`][Self::on_main_thread()] on the main thread, and then continue to pop
     /// tasks off this queue there until it is empty.
     tasks: ArrayQueue<Task<P>>,
+    /// Closed on destruction before the last strong reference is dropped, so no off-thread path
+    /// ends up dropping the wrapper.
+    // DELTON FORK DELTA: npgate-1
+    pub(crate) lifetime_gate: Arc<LifetimeGate>,
     /// Raised by the plugin's [`HostNotices`] when parameter values changed with no editor open;
     /// taken by the `RescanParamValues` task, so a burst of notices posts one task.
     // DELTON FORK DELTA: hpre-1
@@ -384,7 +393,8 @@ pub enum Task<P: Plugin> {
 /// raised it posts one `RescanParamValues` task.
 // DELTON FORK DELTA: hpre-1
 struct ClapHostNotices<P: ClapPlugin> {
-    wrapper: Weak<Wrapper<P>>,
+    // DELTON FORK DELTA: npgate-1: notices come from any thread, the audio thread included
+    wrapper: GatedWeak<Wrapper<P>>,
 }
 
 impl<P: ClapPlugin> HostNoticeSink for ClapHostNotices<P> {
@@ -467,7 +477,7 @@ pub enum OutputParamEvent {
 /// Because CLAP has this [`clap_host::request_host_callback()`] function, we don't need to use
 /// `OsEventLoop` and can instead just request a main thread callback directly.
 impl<P: ClapPlugin> EventLoop<Task<P>, Wrapper<P>> for Wrapper<P> {
-    fn new_and_spawn(_executor: Weak<Self>) -> Self {
+    fn new_and_spawn(_executor: Weak<Self>, _gate: Arc<LifetimeGate>) -> Self {
         panic!("What are you doing");
     }
 
@@ -482,6 +492,11 @@ impl<P: ClapPlugin> EventLoop<Task<P>, Wrapper<P>> for Wrapper<P> {
 
     // DELTON FORK DELTA: hpre-1
     fn post_gui(&self, task: Task<P>) -> bool {
+        // DELTON FORK DELTA: npgate-1: CLAP forbids `request_callback` after `destroy` returned, and
+        // `destroy` closes the gate first, so a poster still in this window finishes before it
+        let Some(_guard) = self.lifetime_gate.enter() else {
+            return false;
+        };
         // Legal on the main thread too: `request_callback` is callable from any thread, and the
         // host runs `on_main_thread` on a later turn of its loop, never inside this call
         let success = self.tasks.push(task).is_ok();
@@ -505,7 +520,9 @@ impl<P: ClapPlugin> EventLoop<Task<P>, Wrapper<P>> for Wrapper<P> {
     fn is_main_thread(&self) -> bool {
         // If the host supports the thread check interface then we'll use that, otherwise we'll
         // check if this is the same thread as the one that created the plugin instance.
-        match &*self.host_thread_check.borrow() {
+        // Before `init` has answered there is no extension, and the thread that created the instance
+        // is the main thread.
+        match self.host_thread_check.get() {
             Some(thread_check) => {
                 unsafe_clap_call! { thread_check=>is_main_thread(&*self.host_callback) }
             }
@@ -881,7 +898,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             poly_mod_ids_by_hash,
             output_parameter_events: ArrayQueue::new(OUTPUT_EVENT_QUEUE_CAPACITY),
 
-            host_thread_check: AtomicRefCell::new(None),
+            host_thread_check: OnceLock::new(),
 
             // DELTON FORK DELTA: hpre-2
             clap_plugin_preset_load: clap_plugin_preset_load {
@@ -945,6 +962,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             ),
 
             tasks: ArrayQueue::new(TASK_QUEUE_CAPACITY),
+            lifetime_gate: Arc::new(LifetimeGate::new()),
             param_values_notice: NoticeFlag::default(),
             note_names_notice: NoticeFlag::default(),
             main_thread_id: thread::current().id(),
@@ -965,7 +983,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             .try_lock()
             .unwrap()
             .attach_host_notices(HostNotices::new(Arc::new(ClapHostNotices {
-                wrapper: Arc::downgrade(&wrapper),
+                wrapper: GatedWeak::new(Arc::downgrade(&wrapper), wrapper.lifetime_gate.clone()),
             })));
 
         // Ask for the presets once and keep them, so a host load never locks the plugin.
@@ -979,8 +997,10 @@ impl<P: ClapPlugin> Wrapper<P> {
         wrapper.clap_plugin.borrow_mut().plugin_data = Arc::as_ptr(&wrapper) as *mut _;
 
         // Initialize the background thread **before** the editor!
-        *wrapper.background_thread.borrow_mut() =
-            Some(BackgroundThread::get_or_create(Arc::downgrade(&wrapper)));
+        *wrapper.background_thread.borrow_mut() = Some(BackgroundThread::get_or_create(
+            Arc::downgrade(&wrapper),
+            wrapper.lifetime_gate.clone(),
+        ));
 
         // The editor also needs to be initialized later so the Async executor can work.
         #[cfg(feature = "editor")]
@@ -991,8 +1011,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                 .unwrap()
                 .editor(nice_plug_core::context::gui::AsyncExecutor::new(
                     Arc::new({
+                        let gate = wrapper.lifetime_gate.clone();
                         let wrapper = Arc::downgrade(&wrapper);
                         move |task| {
+                            // DELTON FORK DELTA: npgate-1: entered before the upgrade, left after the strong
+                            // reference is gone, so a closing instance is never dropped on this thread
+                            let Some(_guard) = gate.enter() else {
+                                return;
+                            };
                             let wrapper = match wrapper.upgrade() {
                                 Some(wrapper) => wrapper,
                                 None => return,
@@ -1006,8 +1032,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                         }
                     }),
                     Arc::new({
+                        let gate = wrapper.lifetime_gate.clone();
                         let wrapper = Arc::downgrade(&wrapper);
                         move |task| {
+                            // DELTON FORK DELTA: npgate-1: entered before the upgrade, left after the strong
+                            // reference is gone, so a closing instance is never dropped on this thread
+                            let Some(_guard) = gate.enter() else {
+                                return;
+                            };
                             let wrapper = match wrapper.upgrade() {
                                 Some(wrapper) => wrapper,
                                 None => return,
@@ -1971,10 +2003,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                 &wrapper.host_callback,
                 CLAP_EXT_VOICE_INFO,
             );
-            *wrapper.host_thread_check.borrow_mut() = query_host_extension::<clap_host_thread_check>(
+            // DELTON FORK DELTA: npgate-1
+            if let Some(thread_check) = query_host_extension::<clap_host_thread_check>(
                 &wrapper.host_callback,
                 CLAP_EXT_THREAD_CHECK,
-            );
+            ) {
+                let _ = wrapper.host_thread_check.set(thread_check);
+            }
             // DELTON FORK DELTA: hpre-2
             *wrapper.host_preset_load.borrow_mut() = query_host_extension::<clap_host_preset_load>(
                 &wrapper.host_callback,
@@ -2002,6 +2037,13 @@ impl<P: ClapPlugin> Wrapper<P> {
     unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
         assert!(!plugin.is_null() && unsafe { !(*plugin).plugin_data.is_null() });
         let this = unsafe { Arc::from_raw((*plugin).plugin_data as *mut Self) };
+
+        // DELTON FORK DELTA: npgate-1: no off-thread path may hold an upgraded reference past this
+        // point, or it would drop the wrapper on its own thread. Tasks still queued are dropped
+        // here, on the main thread.
+        this.lifetime_gate.close();
+        while this.tasks.pop().is_some() {}
+
         crate::nice_debug_assert_eq!(Arc::strong_count(&this), 1);
 
         drop(this);
@@ -3084,7 +3126,8 @@ impl<P: ClapPlugin> Wrapper<P> {
                 });
 
                 struct ClapHostMainThreadCaller<P: ClapPlugin> {
-                    wrapper: Weak<Wrapper<P>>,
+                    // DELTON FORK DELTA: npgate-1: called from the editor's own threads
+                    wrapper: GatedWeak<Wrapper<P>>,
                 }
 
                 impl<P: ClapPlugin> HostMainThreadCaller for ClapHostMainThreadCaller<P> {
@@ -3097,7 +3140,10 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                 let main_thread_caller: Box<dyn HostMainThreadCaller> =
                     Box::new(ClapHostMainThreadCaller {
-                        wrapper: wrapper.this.borrow().clone(),
+                        wrapper: GatedWeak::new(
+                            wrapper.this.borrow().clone(),
+                            wrapper.lifetime_gate.clone(),
+                        ),
                     });
 
                 let fallback_scale_factor = wrapper.fallback_scale_factor.load();

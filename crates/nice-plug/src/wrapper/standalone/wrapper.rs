@@ -266,8 +266,11 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
             current_latency: AtomicU32::new(0),
         });
 
-        *wrapper.event_loop.borrow_mut() =
-            Some(OsEventLoop::new_and_spawn(Arc::downgrade(&wrapper)));
+        *wrapper.event_loop.borrow_mut() = Some(OsEventLoop::new_and_spawn(
+            Arc::downgrade(&wrapper),
+            // Never closed: the standalone's wrapper is owned by its own thread
+            Arc::new(crate::event_loop::LifetimeGate::new()),
+        ));
 
         // The editor needs to be initialized later so the Async executor can work.
         #[cfg(feature = "editor")]

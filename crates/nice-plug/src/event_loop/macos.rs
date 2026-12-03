@@ -49,7 +49,7 @@ where
     T: Send + 'static,
     E: MainThreadExecutor<T> + 'static,
 {
-    fn new_and_spawn(executor: Weak<E>) -> Self {
+    fn new_and_spawn(executor: Weak<E>, gate: std::sync::Arc<super::LifetimeGate>) -> Self {
         let (main_thread_sender, main_thread_receiver) =
             channel::bounded::<T>(super::TASK_QUEUE_CAPACITY);
 
@@ -80,7 +80,7 @@ where
 
         Self {
             executor: executor.clone(),
-            background_thread: BackgroundThread::get_or_create(executor),
+            background_thread: BackgroundThread::get_or_create(executor, gate),
             loop_source: LoopSourceWrapper(loop_source),
             main_thread_sender,
             _callback_data: callback_data,

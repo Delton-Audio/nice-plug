@@ -46,7 +46,7 @@ use super::util::{
     VST3_MIDI_PRESET_PARAMS_END, VST3_MIDI_PRESET_PARAMS_START, VST3_PROGRAM_PARAM_ID,
     midi_value_from_normalized, program_from_normalized, program_index,
 };
-use crate::event_loop::{EventLoop, MainThreadExecutor, OsEventLoop};
+use crate::event_loop::{EventLoop, GatedWeak, LifetimeGate, MainThreadExecutor, OsEventLoop};
 use crate::util::permit_alloc;
 use crate::wrapper::state;
 use crate::wrapper::util::buffer_management::BufferManager;
@@ -107,6 +107,10 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     ///
     /// TODO: Is there a better type for Send+Sync late initialization?
     pub event_loop: AtomicRefCell<Option<OsEventLoop<Task<P>, Self>>>,
+    /// Closed on destruction before the last strong reference is dropped, so no off-thread path
+    /// ends up dropping the wrapper.
+    // DELTON FORK DELTA: npgate-1
+    pub(crate) lifetime_gate: Arc<LifetimeGate>,
 
     /// Raised by the plugin's [`HostNotices`] when parameter values changed with no editor open;
     /// taken by the `ParamValuesNotice` task, so a burst of notices posts one task.
@@ -404,7 +408,8 @@ impl MidiPresetChange {
 /// raised it posts one `ParamValuesNotice` task.
 // DELTON FORK DELTA: hpre-1
 struct Vst3HostNotices<P: Vst3Plugin> {
-    wrapper: std::sync::Weak<WrapperInner<P>>,
+    // DELTON FORK DELTA: npgate-1: notices come from any thread, the audio thread included
+    wrapper: GatedWeak<WrapperInner<P>>,
 }
 
 impl<P: Vst3Plugin> HostNoticeSink for Vst3HostNotices<P> {
@@ -596,6 +601,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             is_editor_open: AtomicBool::new(false),
 
             event_loop: AtomicRefCell::new(None),
+            lifetime_gate: Arc::new(LifetimeGate::new()),
             // DELTON FORK DELTA: hpre-1
             param_values_notice: NoticeFlag::default(),
             // DELTON FORK DELTA: hpre-3
@@ -672,8 +678,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         // FIXME: Right now this is safe, but if we are going to have a singleton main thread queue
         //        serving multiple plugin instances, Arc can't be used because its reference count
         //        is separate from the internal COM-style reference count.
-        *wrapper.event_loop.borrow_mut() =
-            Some(OsEventLoop::new_and_spawn(Arc::downgrade(&wrapper)));
+        *wrapper.event_loop.borrow_mut() = Some(OsEventLoop::new_and_spawn(
+            Arc::downgrade(&wrapper),
+            wrapper.lifetime_gate.clone(),
+        ));
 
         // Hand the plugin its channel to the host before anything else can run. The plugin lock is
         // free: nothing but this function has the wrapper yet.
@@ -683,7 +691,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             .try_lock()
             .unwrap()
             .attach_host_notices(HostNotices::new(Arc::new(Vst3HostNotices {
-                wrapper: Arc::downgrade(&wrapper),
+                wrapper: GatedWeak::new(Arc::downgrade(&wrapper), wrapper.lifetime_gate.clone()),
             })));
 
         // Asked once, as the CLAP wrapper does: a host load goes through this handle and never
@@ -714,8 +722,14 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                 .unwrap()
                 .editor(nice_plug_core::context::gui::AsyncExecutor::new(
                     Arc::new({
+                        let gate = wrapper.lifetime_gate.clone();
                         let wrapper = Arc::downgrade(&wrapper);
                         move |task| {
+                            // DELTON FORK DELTA: npgate-1: entered before the upgrade, left after the strong
+                            // reference is gone, so a closing instance is never dropped on this thread
+                            let Some(_guard) = gate.enter() else {
+                                return;
+                            };
                             let wrapper = match wrapper.upgrade() {
                                 Some(wrapper) => wrapper,
                                 None => return,
@@ -729,8 +743,14 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                         }
                     }),
                     Arc::new({
+                        let gate = wrapper.lifetime_gate.clone();
                         let wrapper = Arc::downgrade(&wrapper);
                         move |task| {
+                            // DELTON FORK DELTA: npgate-1: entered before the upgrade, left after the strong
+                            // reference is gone, so a closing instance is never dropped on this thread
+                            let Some(_guard) = gate.enter() else {
+                                return;
+                            };
                             let wrapper = match wrapper.upgrade() {
                                 Some(wrapper) => wrapper,
                                 None => return,

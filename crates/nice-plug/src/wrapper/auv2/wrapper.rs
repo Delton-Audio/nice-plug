@@ -66,7 +66,7 @@ use super::workgroup::{OsRetain, WorkgroupSlot};
 #[cfg(feature = "editor")]
 use super::view;
 use super::AuPlugin;
-use crate::event_loop::{EventLoop, MainThreadExecutor, OsEventLoop};
+use crate::event_loop::{EventLoop, GatedWeak, LifetimeGate, MainThreadExecutor, OsEventLoop};
 use crate::util::permit_alloc;
 use crate::wrapper::util::buffer_management::BufferManager;
 // DELTON FORK DELTA: hpre-1
@@ -475,6 +475,10 @@ pub(crate) struct Wrapper<P: AuPlugin> {
     /// A realtime-safe task queue so the wrapper can schedule tasks that need to run on the main
     /// thread. Posted to through [`Self::schedule_gui()`]. Initialized late: it needs the `Arc`.
     event_loop: AtomicRefCell<Option<OsEventLoop<Task<P>, Self>>>,
+    /// Closed on destruction before the last strong reference is dropped, so no off-thread path
+    /// ends up dropping the wrapper.
+    // DELTON FORK DELTA: npgate-1
+    pub(crate) lifetime_gate: Arc<LifetimeGate>,
     /// Raised by the plugin's [`HostNotices`] when parameter values changed with no editor open;
     /// taken by the `ParamValuesNotice` task, so a burst of notices posts one task.
     // DELTON FORK DELTA: hpre-1
@@ -711,6 +715,7 @@ impl<P: AuPlugin> Wrapper<P> {
             #[cfg(feature = "editor")]
             editor_slot: AtomicRefCell::new(None),
             event_loop: AtomicRefCell::new(None),
+            lifetime_gate: Arc::new(LifetimeGate::new()),
             // DELTON FORK DELTA: hpre-1
             param_values_notice: NoticeFlag::default(),
 
@@ -780,8 +785,10 @@ impl<P: AuPlugin> Wrapper<P> {
         });
 
         // The event loop needs the `Arc` to hold a weak reference to the wrapper
-        *wrapper.event_loop.borrow_mut() =
-            Some(OsEventLoop::new_and_spawn(Arc::downgrade(&wrapper)));
+        *wrapper.event_loop.borrow_mut() = Some(OsEventLoop::new_and_spawn(
+            Arc::downgrade(&wrapper),
+            wrapper.lifetime_gate.clone(),
+        ));
 
         // Hand the plugin its channel to the host before anything else can run. The plugin lock is
         // free: nothing but this function has the wrapper yet.
@@ -791,7 +798,7 @@ impl<P: AuPlugin> Wrapper<P> {
             .try_lock()
             .unwrap()
             .attach_host_notices(HostNotices::new(Arc::new(AuHostNotices {
-                wrapper: Arc::downgrade(&wrapper),
+                wrapper: GatedWeak::new(Arc::downgrade(&wrapper), wrapper.lifetime_gate.clone()),
             })));
 
         // The editor also needs to be initialized late so the async executor can work
@@ -804,8 +811,14 @@ impl<P: AuPlugin> Wrapper<P> {
                 .unwrap()
                 .editor(AsyncExecutor::new(
                     Arc::new({
+                        let gate = wrapper.lifetime_gate.clone();
                         let wrapper = Arc::downgrade(&wrapper);
                         move |task| {
+                            // DELTON FORK DELTA: npgate-1: entered before the upgrade, left after the strong
+                            // reference is gone, so a closing instance is never dropped on this thread
+                            let Some(_guard) = gate.enter() else {
+                                return;
+                            };
                             let Some(wrapper) = wrapper.upgrade() else {
                                 return;
                             };
@@ -818,8 +831,14 @@ impl<P: AuPlugin> Wrapper<P> {
                         }
                     }),
                     Arc::new({
+                        let gate = wrapper.lifetime_gate.clone();
                         let wrapper = Arc::downgrade(&wrapper);
                         move |task| {
+                            // DELTON FORK DELTA: npgate-1: entered before the upgrade, left after the strong
+                            // reference is gone, so a closing instance is never dropped on this thread
+                            let Some(_guard) = gate.enter() else {
+                                return;
+                            };
                             let Some(wrapper) = wrapper.upgrade() else {
                                 return;
                             };
@@ -2944,7 +2963,8 @@ impl<P: AuPlugin> Wrapper<P> {
 /// it posts one `ParamValuesNotice` task.
 // DELTON FORK DELTA: hpre-1
 struct AuHostNotices<P: AuPlugin> {
-    wrapper: Weak<Wrapper<P>>,
+    // DELTON FORK DELTA: npgate-1: notices come from any thread, the audio thread included
+    wrapper: GatedWeak<Wrapper<P>>,
 }
 
 impl<P: AuPlugin> HostNoticeSink for AuHostNotices<P> {
@@ -3051,6 +3071,15 @@ impl<P: AuPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
                     .host_main_thread_callback(&slot.spawned.window)
             }),
         }
+    }
+}
+
+impl<P: AuPlugin> Wrapper<P> {
+    /// Called by `Close` before the host's strong reference is dropped: no off-thread path may be
+    /// left holding an upgraded reference, or it would drop the wrapper on its own thread.
+    // DELTON FORK DELTA: npgate-1
+    pub(crate) fn close_lifetime_gate(&self) {
+        self.lifetime_gate.close();
     }
 }
 

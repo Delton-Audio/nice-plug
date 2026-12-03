@@ -520,7 +520,10 @@ unsafe fn make_view<P: AuPlugin>(unit: *mut c_void) -> *mut AnyObject {
                 wrapper: Arc::downgrade(&wrapper),
             }),
             main_thread_caller: Box::new(AuMainThreadCaller::<P> {
-                wrapper: Arc::downgrade(&wrapper),
+                wrapper: crate::event_loop::GatedWeak::new(
+                    Arc::downgrade(&wrapper),
+                    wrapper.lifetime_gate.clone(),
+                ),
             }),
         }),
     );
@@ -740,7 +743,8 @@ impl<P: AuPlugin> HostCallbacks for AuHostCallbacks<P> {
 
 /// Wakes the main thread for the editor.
 struct AuMainThreadCaller<P: AuPlugin> {
-    wrapper: Weak<Wrapper<P>>,
+    // DELTON FORK DELTA: npgate-1: called from the editor's own threads
+    wrapper: crate::event_loop::GatedWeak<Wrapper<P>>,
 }
 
 impl<P: AuPlugin> HostMainThreadCaller for AuMainThreadCaller<P> {

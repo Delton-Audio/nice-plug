@@ -30,10 +30,10 @@ where
     T: Send + 'static,
     E: MainThreadExecutor<T> + 'static,
 {
-    fn new_and_spawn(executor: Weak<E>) -> Self {
+    fn new_and_spawn(executor: Weak<E>, gate: std::sync::Arc<super::LifetimeGate>) -> Self {
         Self {
             executor: executor.clone(),
-            background_thread: BackgroundThread::get_or_create(executor),
+            background_thread: BackgroundThread::get_or_create(executor, gate),
             main_thread_id: thread::current().id(),
         }
     }

@@ -106,6 +106,10 @@ impl<P: Vst3Plugin> Default for Wrapper<P> {
 
 impl<P: Vst3Plugin> Drop for Wrapper<P> {
     fn drop(&mut self) {
+        // DELTON FORK DELTA: npgate-1: before `inner` goes, so no off-thread path is left holding an
+        // upgraded reference that would drop it on its own thread
+        self.inner.lifetime_gate.close();
+
         crate::nice_debug_assert_eq!(Arc::strong_count(&self.inner), 1);
     }
 }

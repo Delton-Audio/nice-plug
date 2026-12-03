@@ -83,7 +83,7 @@ where
     T: Send + 'static,
     E: MainThreadExecutor<T> + 'static,
 {
-    fn new_and_spawn(executor: Weak<E>) -> Self {
+    fn new_and_spawn(executor: Weak<E>, gate: std::sync::Arc<super::LifetimeGate>) -> Self {
         let (tasks_sender, tasks_receiver) = channel::bounded(super::TASK_QUEUE_CAPACITY);
 
         // Window classes need to have unique names or else multiple plugins loaded into the same
@@ -151,7 +151,7 @@ where
             message_window: HwndWrapper(window),
             message_window_class_name: class_name,
             tasks_sender,
-            background_thread: BackgroundThread::get_or_create(executor),
+            background_thread: BackgroundThread::get_or_create(executor, gate),
         }
     }
 
@@ -302,7 +302,12 @@ mod tests {
                     let executor = Arc::new(TestExecutor);
                     barrier.wait();
                     let loops: Vec<WindowsEventLoop<(), TestExecutor>> = (0..16)
-                        .map(|_| WindowsEventLoop::new_and_spawn(Arc::downgrade(&executor)))
+                        .map(|_| {
+                            WindowsEventLoop::new_and_spawn(
+                                Arc::downgrade(&executor),
+                                Arc::new(crate::event_loop::LifetimeGate::new()),
+                            )
+                        })
                         .collect();
                     // Dropped on the thread that created the windows, as DestroyWindow requires
                     drop(loops);

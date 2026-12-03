@@ -3,6 +3,7 @@
 use std::sync::Weak;
 
 mod background_thread;
+mod lifetime_gate;
 
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
 mod linux;
@@ -12,6 +13,7 @@ mod macos;
 mod windows;
 
 pub(crate) use self::background_thread::BackgroundThread;
+pub(crate) use self::lifetime_gate::{GatedWeak, LifetimeGate};
 
 #[cfg_attr(not(feature = "vst3"), allow(unused_imports))]
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
@@ -46,8 +48,12 @@ where
 {
     /// Create and start a new event loop. The thread this is called on will be designated as the
     /// main thread, so this should be called when constructing the wrapper.
+    ///
+    /// The `gate` is the executor's [`LifetimeGate`]: the background worker enters it before it
+    /// upgrades `executor`, so the executor is never dropped on the worker.
+    // DELTON FORK DELTA: npgate-1
     #[allow(unused)]
-    fn new_and_spawn(executor: Weak<E>) -> Self;
+    fn new_and_spawn(executor: Weak<E>, gate: std::sync::Arc<LifetimeGate>) -> Self;
 
     /// Either post the function to the task queue so it can be delegated to the main thread, or
     /// execute the task directly if this is the main thread. This function needs to be callable at

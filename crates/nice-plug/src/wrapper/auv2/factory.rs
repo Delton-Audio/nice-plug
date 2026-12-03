@@ -146,6 +146,8 @@ unsafe extern "C-unwind" fn close<P: AuPlugin>(this: NonNull<c_void>) -> OSStatu
             #[cfg(feature = "editor")]
             wrapper.close_editor();
             wrapper.uninitialize();
+            // DELTON FORK DELTA: npgate-1
+            wrapper.close_lifetime_gate();
         }
         drop(instance);
     }));
