@@ -246,6 +246,14 @@ pub trait OffscreenEditor: Send {
     /// Paints the current frame into `rgba`: `pixel_size().1` rows of `stride` bytes, RGBA8 with
     /// straight (not premultiplied) alpha. False when it could not paint.
     fn paint(&mut self, rgba: &mut [u8], stride: usize) -> bool;
+    /// DELTON FORK DELTA: orend-2b. Changes the scale the next `pixel_size` and `paint` use and keeps
+    /// everything else (the scene, its animations, the frame count). `scale` is finite and in
+    /// 0.25..=8.0 (the caller checks). False when this editor cannot change scale; the caller then
+    /// makes a new one at that scale.
+    fn set_scale(&mut self, scale: f64) -> bool {
+        let _ = scale;
+        false
+    }
 }
 
 /// An editor for a [`Plugin`][crate::plugin::Plugin].

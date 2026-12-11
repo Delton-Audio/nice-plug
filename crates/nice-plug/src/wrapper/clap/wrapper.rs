@@ -154,7 +154,8 @@ pub const CLAP_EXT_DELTON_OFFLINE_UI: &CStr = c"delton.offline-ui/1";
 pub struct delton_plugin_offline_ui {
     /// Makes the offscreen editor at `scale` (0.25..=8.0, finite); writes its pixel size. False when
     /// the plugin has no editor, the editor cannot paint offscreen, or the scale is out of range.
-    /// Replaces one already open.
+    /// When one is already open, re-scales it and keeps its state; `close` then `open` starts a
+    /// fresh one.
     pub open: Option<
         unsafe extern "C" fn(
             plugin: *const clap_plugin,
@@ -3907,6 +3908,22 @@ impl<P: ClapPlugin> Wrapper<P> {
         crate::nice_debug_assert!(wrapper.is_main_thread());
         if !scale.is_finite() || !(0.25..=8.0).contains(&scale) {
             return false;
+        }
+
+        // DELTON FORK DELTA: orend-2b. One already open is re-scaled and keeps its state; the lock is
+        // released before the code below takes it again
+        {
+            let mut open = wrapper.offline_ui.lock();
+            if let Some((editor, _)) = open.as_mut() {
+                if editor.set_scale(scale) {
+                    let (pixel_width, pixel_height) = editor.pixel_size();
+                    unsafe {
+                        *width = pixel_width;
+                        *height = pixel_height;
+                    }
+                    return true;
+                }
+            }
         }
 
         let editor = wrapper.editor.borrow();
