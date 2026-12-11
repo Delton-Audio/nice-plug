@@ -236,6 +236,18 @@ pub trait EditorHandle: Send + 'static {
     fn param_modulation_changed(&self, id: &str, modulation_offset: f32);
 }
 
+/// DELTON FORK DELTA: orend-3. An editor painted into memory with no window: the same UI, for
+/// offline renders. Main thread only.
+pub trait OffscreenEditor: Send {
+    /// One painted frame's size in physical pixels (the logical size times the scale it was made with).
+    fn pixel_size(&self) -> (u32, u32);
+    /// Runs one UI frame `elapsed` after the offscreen editor was made; `frame_index` counts from 0.
+    fn tick(&mut self, elapsed: std::time::Duration, frame_index: u64);
+    /// Paints the current frame into `rgba`: `pixel_size().1` rows of `stride` bytes, RGBA8 with
+    /// straight (not premultiplied) alpha. False when it could not paint.
+    fn paint(&mut self, rgba: &mut [u8], stride: usize) -> bool;
+}
+
 /// An editor for a [`Plugin`][crate::plugin::Plugin].
 pub trait Editor: Send {
     type Handle: EditorHandle;
@@ -288,6 +300,13 @@ pub trait Editor: Send {
     fn set_scale_factor_before_spawn(&self, scale_factor: f64) -> bool {
         let _ = scale_factor;
         false
+    }
+
+    /// DELTON FORK DELTA: orend-3. The same UI painted into memory with no window, or `None` (the
+    /// default) when this editor cannot. `scale` is the physical pixels per logical pixel.
+    fn offscreen(&self, scale: f64) -> Option<Box<dyn OffscreenEditor>> {
+        let _ = scale;
+        None
     }
 
     /// Describes whether and how the host may resize this editor. The wrapper

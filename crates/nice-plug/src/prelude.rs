@@ -32,7 +32,9 @@ pub use crate::context::remote_controls::{
     RemoteControlsContext, RemoteControlsPage, RemoteControlsSection,
 };
 #[cfg(feature = "editor")]
-pub use crate::editor::{Editor, Modifiers, ParentWindowHandle, ResizeHint, VirtualKeyCode};
+pub use crate::editor::{
+    Editor, Modifiers, OffscreenEditor, ParentWindowHandle, ResizeHint, VirtualKeyCode,
+};
 // DELTON FORK DELTA: hpre-1
 pub use crate::host_notices::{HostNoticeSink, HostNotices};
 // DELTON FORK DELTA: hpre-2

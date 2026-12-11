@@ -76,7 +76,7 @@ use nice_plug_core::context::gui::GuiContext;
 // DELTON FORK DELTA
 use nice_plug_core::context::process::{ParamAutomationPoint, Transport};
 #[cfg(feature = "editor")]
-use nice_plug_core::editor::{Editor, SpawnedEditor};
+use nice_plug_core::editor::{Editor, OffscreenEditor, SpawnedEditor};
 // DELTON FORK DELTA: hpre-1
 use nice_plug_core::host_notices::{HostNoticeSink, HostNotices};
 // DELTON FORK DELTA: hpre-2
@@ -141,6 +141,38 @@ const OUTPUT_EVENT_QUEUE_CAPACITY: usize = 2048;
 /// If your plugin needs more storgage space than this, please post an issue in the nice-plug
 /// repository.
 const MAX_STATE_BYTES: u64 = 268_435_456;
+
+/// The id of the offline UI extension: the plugin's editor painted into memory with no window.
+// DELTON FORK DELTA: orend-3
+pub const CLAP_EXT_DELTON_OFFLINE_UI: &CStr = c"delton.offline-ui/1";
+
+/// The plugin side of [`CLAP_EXT_DELTON_OFFLINE_UI`]. Every call is main thread only.
+// DELTON FORK DELTA: orend-3
+#[cfg(feature = "editor")]
+#[allow(non_camel_case_types)]
+#[repr(C)]
+pub struct delton_plugin_offline_ui {
+    /// Makes the offscreen editor at `scale` (0.25..=8.0, finite); writes its pixel size. False when
+    /// the plugin has no editor, the editor cannot paint offscreen, or the scale is out of range.
+    /// Replaces one already open.
+    pub open: Option<
+        unsafe extern "C" fn(
+            plugin: *const clap_plugin,
+            scale: f64,
+            width: *mut u32,
+            height: *mut u32,
+        ) -> bool,
+    >,
+    /// Runs one UI frame at `elapsed_seconds` (finite, >= 0) since `open`. Ignored when not open.
+    pub tick: Option<unsafe extern "C" fn(plugin: *const clap_plugin, elapsed_seconds: f64)>,
+    /// Paints the current frame into `rgba` (`height` rows of `stride` bytes; `stride >= width * 4`).
+    /// False when not open, `rgba` is null or `stride` is too small.
+    pub paint: Option<
+        unsafe extern "C" fn(plugin: *const clap_plugin, rgba: *mut u8, stride: u32) -> bool,
+    >,
+    /// Drops the offscreen editor. Harmless when not open.
+    pub close: Option<unsafe extern "C" fn(plugin: *const clap_plugin)>,
+}
 
 pub struct Wrapper<P: ClapPlugin> {
     /// A reference to this object, upgraded to an `Arc<Self>` for the GUI context.
@@ -230,6 +262,14 @@ pub struct Wrapper<P: ClapPlugin> {
 
     #[cfg(feature = "editor")]
     clap_plugin_gui: clap_plugin_gui,
+    /// `delton.offline-ui/1`, answered only when the plugin has an editor.
+    // DELTON FORK DELTA: orend-3
+    #[cfg(feature = "editor")]
+    clap_plugin_offline_ui: delton_plugin_offline_ui,
+    /// The editor painted into memory, and the index of the next frame `tick` runs. Main thread only.
+    // DELTON FORK DELTA: orend-3
+    #[cfg(feature = "editor")]
+    offline_ui: Mutex<Option<(Box<dyn OffscreenEditor>, u64)>>,
     #[cfg(feature = "editor")]
     host_gui: AtomicRefCell<Option<ClapPtr<clap_host_gui>>>,
 
@@ -867,6 +907,17 @@ impl<P: ClapPlugin> Wrapper<P> {
             },
             #[cfg(feature = "editor")]
             host_gui: AtomicRefCell::new(None),
+            // DELTON FORK DELTA: orend-3
+            #[cfg(feature = "editor")]
+            clap_plugin_offline_ui: delton_plugin_offline_ui {
+                open: Some(Self::ext_offline_ui_open),
+                tick: Some(Self::ext_offline_ui_tick),
+                paint: Some(Self::ext_offline_ui_paint),
+                close: Some(Self::ext_offline_ui_close),
+            },
+            // DELTON FORK DELTA: orend-3
+            #[cfg(feature = "editor")]
+            offline_ui: Mutex::new(None),
 
             clap_plugin_latency: clap_plugin_latency {
                 get: Some(Self::ext_latency_get),
@@ -2687,6 +2738,18 @@ impl<P: ClapPlugin> Wrapper<P> {
             } else {
                 std::ptr::null()
             }
+        } else if id == CLAP_EXT_DELTON_OFFLINE_UI {
+            // DELTON FORK DELTA: orend-3
+            #[cfg(not(feature = "editor"))]
+            return std::ptr::null();
+
+            // Only a plugin with an editor has a UI to paint
+            #[cfg(feature = "editor")]
+            if wrapper.editor.borrow().is_some() {
+                &wrapper.clap_plugin_offline_ui as *const _ as *const c_void
+            } else {
+                std::ptr::null()
+            }
         } else if id == CLAP_EXT_AUDIO_PORTS_CONFIG {
             &wrapper.clap_plugin_audio_ports_config as *const _ as *const c_void
         } else if id == CLAP_EXT_AUDIO_PORTS {
@@ -3822,6 +3885,109 @@ impl<P: ClapPlugin> Wrapper<P> {
         out.key = i16::from(name.key);
         out.channel = name.channel.map_or(-1, i16::from);
         true
+    }
+
+    // DELTON FORK DELTA: orend-3
+    #[cfg(feature = "editor")]
+    unsafe extern "C" fn ext_offline_ui_open(
+        plugin: *const clap_plugin,
+        scale: f64,
+        width: *mut u32,
+        height: *mut u32,
+    ) -> bool {
+        check_null_ptr!(
+            false,
+            plugin,
+            unsafe { (*plugin).plugin_data },
+            width,
+            height
+        );
+        let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
+
+        crate::nice_debug_assert!(wrapper.is_main_thread());
+        if !scale.is_finite() || !(0.25..=8.0).contains(&scale) {
+            return false;
+        }
+
+        let editor = wrapper.editor.borrow();
+        let Some(editor) = editor.as_ref() else {
+            return false;
+        };
+        // Built before the one already open is dropped, so a refusal leaves that one in place
+        let Some(offscreen) = editor.lock().offscreen(scale) else {
+            return false;
+        };
+        let (pixel_width, pixel_height) = offscreen.pixel_size();
+        unsafe {
+            *width = pixel_width;
+            *height = pixel_height;
+        }
+        *wrapper.offline_ui.lock() = Some((offscreen, 0));
+        true
+    }
+
+    // DELTON FORK DELTA: orend-3
+    #[cfg(feature = "editor")]
+    unsafe extern "C" fn ext_offline_ui_tick(plugin: *const clap_plugin, elapsed_seconds: f64) {
+        check_null_ptr!((), plugin, unsafe { (*plugin).plugin_data });
+        let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
+
+        crate::nice_debug_assert!(wrapper.is_main_thread());
+        if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 {
+            return;
+        }
+        let Ok(elapsed) = Duration::try_from_secs_f64(elapsed_seconds) else {
+            return;
+        };
+
+        if let Some((editor, next_frame)) = wrapper.offline_ui.lock().as_mut() {
+            editor.tick(elapsed, *next_frame);
+            *next_frame += 1;
+        }
+    }
+
+    // DELTON FORK DELTA: orend-3
+    #[cfg(feature = "editor")]
+    unsafe extern "C" fn ext_offline_ui_paint(
+        plugin: *const clap_plugin,
+        rgba: *mut u8,
+        stride: u32,
+    ) -> bool {
+        check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data });
+        let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
+
+        crate::nice_debug_assert!(wrapper.is_main_thread());
+        if rgba.is_null() {
+            return false;
+        }
+
+        let mut open = wrapper.offline_ui.lock();
+        let Some((editor, _)) = open.as_mut() else {
+            return false;
+        };
+        let (width, height) = editor.pixel_size();
+        let stride = stride as usize;
+        if stride < width as usize * 4 {
+            return false;
+        }
+        let Some(len) = stride.checked_mul(height as usize) else {
+            return false;
+        };
+        // The host promised `height` rows of `stride` bytes at `rgba`
+        let rgba = unsafe { std::slice::from_raw_parts_mut(rgba, len) };
+        editor.paint(rgba, stride)
+    }
+
+    // DELTON FORK DELTA: orend-3
+    #[cfg(feature = "editor")]
+    unsafe extern "C" fn ext_offline_ui_close(plugin: *const clap_plugin) {
+        check_null_ptr!((), plugin, unsafe { (*plugin).plugin_data });
+        let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
+
+        crate::nice_debug_assert!(wrapper.is_main_thread());
+        // Dropped after the lock is released, so the editor's own drop never runs under it
+        let closed = wrapper.offline_ui.lock().take();
+        drop(closed);
     }
 
     unsafe extern "C" fn ext_remote_controls_get(
