@@ -35,6 +35,14 @@ pub fn run_module_deinit_hooks() {
     }
 }
 
+// DELTON FORK DELTA: hqk-2
+/// Runs one host-called entry point of an export macro's expansion under the panic guard. Public
+/// (but `#[doc(hidden)]`) only so the macro expansion in a plugin crate can reach it.
+#[doc(hidden)]
+pub fn guard_entry<R>(entry: &'static str, on_panic: R, body: impl FnOnce() -> R) -> R {
+    util::guard::guard(entry, on_panic, body)
+}
+
 #[cfg(feature = "standalone")]
 pub mod standalone;
 #[cfg(feature = "vst3")]

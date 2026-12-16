@@ -129,17 +129,25 @@ macro_rules! nice_export_clap {
             }
 
             unsafe extern "C" fn get_plugin_count(_factory: *const clap_plugin_factory) -> u32 {
-                plugin_descriptors().len() as u32
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("clap_plugin_factory.get_plugin_count", 0, || {
+                    plugin_descriptors().len() as u32
+                })
             }
 
             unsafe extern "C" fn get_plugin_descriptor (
                 _factory: *const clap_plugin_factory,
                 index: u32,
             ) -> *const clap_plugin_descriptor  {
-                match plugin_descriptors().get(index as usize) {
-                    Some(descriptor) => descriptor.clap_plugin_descriptor(),
-                    None => ::std::ptr::null()
-                }
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry(
+                    "clap_plugin_factory.get_plugin_descriptor",
+                    ::std::ptr::null(),
+                    || match plugin_descriptors().get(index as usize) {
+                        Some(descriptor) => descriptor.clap_plugin_descriptor(),
+                        None => ::std::ptr::null()
+                    },
+                )
             }
 
             unsafe extern "C" fn create_plugin (
@@ -147,57 +155,66 @@ macro_rules! nice_export_clap {
                 host: *const clap_host,
                 plugin_id: *const c_char,
             ) -> *const clap_plugin  {
-                if plugin_id.is_null() {
-                    return ::std::ptr::null();
-                }
-                // DELTON FORK DELTA: hqk-1: a NULL host, or one with a NULL base function, is
-                // refused here instead of panicking in the wrapper later.
-                if host.is_null() {
-                    return ::std::ptr::null();
-                }
-                {
-                    let host = unsafe { &*host };
-                    if host.get_extension.is_none()
-                        || host.request_restart.is_none()
-                        || host.request_process.is_none()
-                        || host.request_callback.is_none()
-                    {
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("clap_plugin_factory.create_plugin", ::std::ptr::null(), || {
+                    if plugin_id.is_null() {
                         return ::std::ptr::null();
                     }
-                }
-                let plugin_id_cstr = unsafe { CStr::from_ptr(plugin_id) };
-
-                // This isn't great, but we'll just assume that `$plugin_ids` and the descriptors
-                // are in the same order. We also can't directly enumerate over them with an index,
-                // which is why we do things the way we do. Otherwise we could have used a tuple
-                // instead.
-                let descriptors = plugin_descriptors();
-                let mut descriptor_idx = 0;
-                $({
-                    let descriptor = &descriptors[descriptor_idx];
-                    if plugin_id_cstr == descriptor.clap_id() {
-                        // Arc does not have a convenient leak function like Box, so this gets a bit awkward
-                        // This pointer gets turned into an Arc and its reference count decremented in
-                        // [Wrapper::destroy()]
-                        return unsafe {(*Arc::into_raw(Wrapper::<$plugin_ty>::new(host)))
-                            .clap_plugin
-                            .as_ptr()};
+                    // DELTON FORK DELTA: hqk-1: a NULL host, or one with a NULL base function, is
+                    // refused here instead of panicking in the wrapper later.
+                    if host.is_null() {
+                        return ::std::ptr::null();
                     }
+                    {
+                        let host = unsafe { &*host };
+                        if host.get_extension.is_none()
+                            || host.request_restart.is_none()
+                            || host.request_process.is_none()
+                            || host.request_callback.is_none()
+                        {
+                            return ::std::ptr::null();
+                        }
+                    }
+                    let plugin_id_cstr = unsafe { CStr::from_ptr(plugin_id) };
 
-                    descriptor_idx += 1;
-                })+
+                    // This isn't great, but we'll just assume that `$plugin_ids` and the descriptors
+                    // are in the same order. We also can't directly enumerate over them with an index,
+                    // which is why we do things the way we do. Otherwise we could have used a tuple
+                    // instead.
+                    let descriptors = plugin_descriptors();
+                    let mut descriptor_idx = 0;
+                    $({
+                        let descriptor = &descriptors[descriptor_idx];
+                        if plugin_id_cstr == descriptor.clap_id() {
+                            // Arc does not have a convenient leak function like Box, so this gets a bit awkward
+                            // This pointer gets turned into an Arc and its reference count decremented in
+                            // [Wrapper::destroy()]
+                            return unsafe {(*Arc::into_raw(Wrapper::<$plugin_ty>::new(host)))
+                                .clap_plugin
+                                .as_ptr()};
+                        }
 
-                ::std::ptr::null()
+                        descriptor_idx += 1;
+                    })+
+
+                    ::std::ptr::null()
+                })
             }
 
             pub extern "C" fn init(_plugin_path: *const c_char) -> bool {
-                $({setup_logger::<$plugin_ty>();})+
-                true
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("clap_plugin_entry.init", false, || {
+                    $({setup_logger::<$plugin_ty>();})+
+                    true
+                })
             }
 
             // DELTON FORK DELTA
             pub extern "C" fn deinit() {
-                $crate::wrapper::run_module_deinit_hooks();
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("clap_plugin_entry.deinit", (), || {
+                    $crate::wrapper::run_module_deinit_hooks();
+                })
             }
 
             // DELTON FORK DELTA: hpre-2
@@ -221,25 +238,28 @@ macro_rules! nice_export_clap {
             }
 
             pub extern "C" fn get_factory(factory_id: *const c_char) -> *const c_void {
-                if factory_id.is_null() {
-                    return ::std::ptr::null();
-                }
-                let factory_id = unsafe { CStr::from_ptr(factory_id) };
-                if factory_id == CLAP_PLUGIN_FACTORY_ID {
-                    &CLAP_PLUGIN_FACTORY as *const _ as *const c_void
-                } else if factory_id == $crate::wrapper::clap::CLAP_PRESET_DISCOVERY_FACTORY_ID
-                    || factory_id == $crate::wrapper::clap::CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT
-                {
-                    // DELTON FORK DELTA: hpre-2
-                    let factory = preset_discovery_factory();
-                    if factory.is_empty() {
-                        ::std::ptr::null()
-                    } else {
-                        factory.as_clap_factory()
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("clap_plugin_entry.get_factory", ::std::ptr::null(), || {
+                    if factory_id.is_null() {
+                        return ::std::ptr::null();
                     }
-                } else {
-                    ::std::ptr::null()
-                }
+                    let factory_id = unsafe { CStr::from_ptr(factory_id) };
+                    if factory_id == CLAP_PLUGIN_FACTORY_ID {
+                        &CLAP_PLUGIN_FACTORY as *const _ as *const c_void
+                    } else if factory_id == $crate::wrapper::clap::CLAP_PRESET_DISCOVERY_FACTORY_ID
+                        || factory_id == $crate::wrapper::clap::CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT
+                    {
+                        // DELTON FORK DELTA: hpre-2
+                        let factory = preset_discovery_factory();
+                        if factory.is_empty() {
+                            ::std::ptr::null()
+                        } else {
+                            factory.as_clap_factory()
+                        }
+                    } else {
+                        ::std::ptr::null()
+                    }
+                })
             }
         }
 

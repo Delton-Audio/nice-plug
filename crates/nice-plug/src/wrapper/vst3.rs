@@ -79,7 +79,7 @@ macro_rules! nice_export_vst3 {
 
             // `vst3` is imported from the VST3 wrapper module
             use $crate::wrapper::vst3::{PluginInfo, Wrapper};
-            use $crate::wrapper::vst3::vst3::Steinberg::{kInvalidArgument, kResultOk, tresult, int32, FIDString, TUID};
+            use $crate::wrapper::vst3::vst3::Steinberg::{kInvalidArgument, kResultFalse, kResultOk, tresult, int32, FIDString, TUID};
             use $crate::wrapper::vst3::vst3::Steinberg::{
                 PFactoryInfo_::FactoryFlags_, IPluginFactory, IPluginFactory2, IPluginFactory3, FUnknown,
                 PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo, IPluginFactoryTrait, IPluginFactory2Trait, IPluginFactory3Trait,
@@ -122,28 +122,37 @@ macro_rules! nice_export_vst3 {
 
             impl IPluginFactoryTrait for Factory {
                 unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
-                    if info.is_null() {
-                        return kInvalidArgument;
-                    }
+                    // DELTON FORK DELTA: hqk-2
+                    $crate::wrapper::guard_entry("IPluginFactory::getFactoryInfo", kResultFalse, || {
+                        if info.is_null() {
+                            return kInvalidArgument;
+                        }
 
-                    // We'll use the first plugin's info for this
-                    unsafe { *info = self.plugin_infos[0].create_factory_info(); }
+                        // We'll use the first plugin's info for this
+                        unsafe { *info = self.plugin_infos[0].create_factory_info(); }
 
-                    kResultOk
+                        kResultOk
+                    })
                 }
 
                 unsafe fn countClasses(&self) -> int32 {
-                    self.plugin_infos.len() as i32
+                    // DELTON FORK DELTA: hqk-2
+                    $crate::wrapper::guard_entry("IPluginFactory::countClasses", 0, || {
+                        self.plugin_infos.len() as i32
+                    })
                 }
 
                 unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
-                    if index < 0 || index >= self.plugin_infos.len() as i32 {
-                        return kInvalidArgument;
-                    }
+                    // DELTON FORK DELTA: hqk-2
+                    $crate::wrapper::guard_entry("IPluginFactory::getClassInfo", kResultFalse, || {
+                        if index < 0 || index >= self.plugin_infos.len() as i32 {
+                            return kInvalidArgument;
+                        }
 
-                    unsafe { *info = self.plugin_infos[index as usize].create_class_info(); }
+                        unsafe { *info = self.plugin_infos[index as usize].create_class_info(); }
 
-                    kResultOk
+                        kResultOk
+                    })
                 }
 
                 unsafe fn createInstance(
@@ -152,45 +161,51 @@ macro_rules! nice_export_vst3 {
                     iid: FIDString,
                     obj: *mut *mut c_void,
                 ) -> tresult {
-                    // Can't use `check_null_ptr!()` here without polluting nice-plug's general
-                    // exports
-                    if cid.is_null() || obj.is_null() {
-                        return kInvalidArgument;
-                    }
+                    // DELTON FORK DELTA: hqk-2
+                    $crate::wrapper::guard_entry("IPluginFactory::createInstance", kResultFalse, || {
+                        // Can't use `check_null_ptr!()` here without polluting nice-plug's general
+                        // exports
+                        if cid.is_null() || obj.is_null() {
+                            return kInvalidArgument;
+                        }
 
-                    unsafe {
-                        let cid = &*(cid as *const [u8; 16]);
+                        unsafe {
+                            let cid = &*(cid as *const [u8; 16]);
 
-                        // This is a poor man's way of treating `$plugin_ty` like an indexable array.
-                        // Assuming `self.plugin_infos` is in the same order, we can simply check all of
-                        // the registered plugin CIDs for matches using an unrolled loop.
-                        let mut plugin_idx = 0;
-                        $({
-                            let plugin_info = &self.plugin_infos[plugin_idx];
-                            if cid == plugin_info.cid {
-                                let wrapper = ComWrapper::new(Wrapper::<$plugin_ty>::new());
-                                let unknown = wrapper.as_com_ref::<FUnknown>().unwrap();
-                                let ptr = unknown.as_ptr();
-                                return ((*(*ptr).vtbl).queryInterface)(ptr, iid as *const TUID, obj);
-                            }
+                            // This is a poor man's way of treating `$plugin_ty` like an indexable array.
+                            // Assuming `self.plugin_infos` is in the same order, we can simply check all of
+                            // the registered plugin CIDs for matches using an unrolled loop.
+                            let mut plugin_idx = 0;
+                            $({
+                                let plugin_info = &self.plugin_infos[plugin_idx];
+                                if cid == plugin_info.cid {
+                                    let wrapper = ComWrapper::new(Wrapper::<$plugin_ty>::new());
+                                    let unknown = wrapper.as_com_ref::<FUnknown>().unwrap();
+                                    let ptr = unknown.as_ptr();
+                                    return ((*(*ptr).vtbl).queryInterface)(ptr, iid as *const TUID, obj);
+                                }
 
-                            plugin_idx += 1;
-                        })+
-                    }
+                                plugin_idx += 1;
+                            })+
+                        }
 
-                    kInvalidArgument
+                        kInvalidArgument
+                    })
                 }
             }
 
             impl IPluginFactory2Trait for Factory {
                 unsafe fn getClassInfo2(&self, index: int32, info: *mut PClassInfo2) -> tresult {
-                    if index < 0 || index >= self.plugin_infos.len() as i32 {
-                        return kInvalidArgument;
-                    }
+                    // DELTON FORK DELTA: hqk-2
+                    $crate::wrapper::guard_entry("IPluginFactory2::getClassInfo2", kResultFalse, || {
+                        if index < 0 || index >= self.plugin_infos.len() as i32 {
+                            return kInvalidArgument;
+                        }
 
-                    unsafe { *info = self.plugin_infos[index as usize].create_class_info_2(); }
+                        unsafe { *info = self.plugin_infos[index as usize].create_class_info_2(); }
 
-                    kResultOk
+                        kResultOk
+                    })
                 }
             }
 
@@ -200,18 +215,24 @@ macro_rules! nice_export_vst3 {
                     index: int32,
                     info: *mut PClassInfoW,
                 ) -> tresult {
-                    if index < 0 || index >= self.plugin_infos.len() as i32 {
-                        return kInvalidArgument;
-                    }
+                    // DELTON FORK DELTA: hqk-2
+                    $crate::wrapper::guard_entry("IPluginFactory3::getClassInfoUnicode", kResultFalse, || {
+                        if index < 0 || index >= self.plugin_infos.len() as i32 {
+                            return kInvalidArgument;
+                        }
 
-                    unsafe { *info = self.plugin_infos[index as usize].create_class_info_unicode(); }
+                        unsafe { *info = self.plugin_infos[index as usize].create_class_info_unicode(); }
 
-                    kResultOk
+                        kResultOk
+                    })
                 }
 
                 unsafe fn setHostContext(&self, _context: *mut FUnknown) -> tresult {
-                    // We don't need to do anything with this
-                    kResultOk
+                    // DELTON FORK DELTA: hqk-2
+                    $crate::wrapper::guard_entry("IPluginFactory3::setHostContext", kResultFalse, || {
+                        // We don't need to do anything with this
+                        kResultOk
+                    })
                 }
             }
         }
@@ -223,12 +244,15 @@ macro_rules! nice_export_vst3 {
 
             /// The VST3 plugin factory entry point.
             pub extern "system" fn GetPluginFactory() -> *mut ::std::ffi::c_void {
-                use $crate::wrapper::vst3::vst3::{ComWrapper, Steinberg::IPluginFactory};
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("GetPluginFactory", ::std::ptr::null_mut(), || {
+                    use $crate::wrapper::vst3::vst3::{ComWrapper, Steinberg::IPluginFactory};
 
-                ComWrapper::new(super::vst3::Factory::new())
-                    .to_com_ptr::<IPluginFactory>()
-                    .unwrap()
-                    .into_raw() as *mut ::std::ffi::c_void
+                    ComWrapper::new(super::vst3::Factory::new())
+                        .to_com_ptr::<IPluginFactory>()
+                        .unwrap()
+                        .into_raw() as *mut ::std::ffi::c_void
+                })
             }
 
             // These two entry points are used on Linux, and they would theoretically also be used on
@@ -237,16 +261,22 @@ macro_rules! nice_export_vst3 {
             #[allow(missing_docs)]
             #[cfg(all(target_family = "unix", not(target_os = "macos")))]
             pub extern "C" fn ModuleEntry(_lib_handle: *mut ::std::ffi::c_void) -> bool {
-                $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
-                true
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("ModuleEntry", false, || {
+                    $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
+                    true
+                })
             }
 
             #[allow(missing_docs)]
             #[cfg(all(target_family = "unix", not(target_os = "macos")))]
             pub extern "C" fn ModuleExit() -> bool {
-                // DELTON FORK DELTA
-                $crate::wrapper::run_module_deinit_hooks();
-                true
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("ModuleExit", false, || {
+                    // DELTON FORK DELTA
+                    $crate::wrapper::run_module_deinit_hooks();
+                    true
+                })
             }
 
             // These two entry points are used on macOS:
@@ -254,16 +284,22 @@ macro_rules! nice_export_vst3 {
             #[allow(missing_docs)]
             #[cfg(target_os = "macos")]
             pub extern "C" fn bundleEntry(_lib_handle: *mut ::std::ffi::c_void) -> bool {
-                $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
-                true
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("bundleEntry", false, || {
+                    $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
+                    true
+                })
             }
 
             #[allow(missing_docs)]
             #[cfg(target_os = "macos")]
             pub extern "C" fn bundleExit() -> bool {
-                // DELTON FORK DELTA
-                $crate::wrapper::run_module_deinit_hooks();
-                true
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("bundleExit", false, || {
+                    // DELTON FORK DELTA
+                    $crate::wrapper::run_module_deinit_hooks();
+                    true
+                })
             }
 
             // And these two entry points are used on Windows:
@@ -271,16 +307,22 @@ macro_rules! nice_export_vst3 {
             #[allow(missing_docs)]
             #[cfg(target_os = "windows")]
             pub extern "system" fn InitDll() -> bool {
-                $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
-                true
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("InitDll", false, || {
+                    $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
+                    true
+                })
             }
 
             #[allow(missing_docs)]
             #[cfg(target_os = "windows")]
             pub extern "system" fn ExitDll() -> bool {
-                // DELTON FORK DELTA
-                $crate::wrapper::run_module_deinit_hooks();
-                true
+                // DELTON FORK DELTA: hqk-2
+                $crate::wrapper::guard_entry("ExitDll", false, || {
+                    // DELTON FORK DELTA
+                    $crate::wrapper::run_module_deinit_hooks();
+                    true
+                })
             }
         }
     };

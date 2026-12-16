@@ -10,8 +10,12 @@ use crate::util::permit_alloc;
 pub(crate) mod buffer_management;
 #[cfg(all(debug_assertions, feature = "editor"))]
 pub(crate) mod context_checks;
+// DELTON FORK DELTA: hqk-2
+pub(crate) mod guard;
 // DELTON FORK DELTA: hpre-1
 pub(crate) mod notice_flag;
+// DELTON FORK DELTA: hqk-2
+pub mod panic_probe;
 // DELTON FORK DELTA
 pub(crate) mod raw_automation;
 

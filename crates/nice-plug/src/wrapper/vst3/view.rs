@@ -27,6 +27,8 @@ use vst3::{Class, ComPtr, ComRef, ComWrapper};
 
 use super::inner::{Task, WrapperInner};
 use crate::editor::{Modifiers, VirtualKeyCode};
+// DELTON FORK DELTA: hqk-2
+use crate::wrapper::util::guard::guard_with;
 use crate::wrapper::vst3::{Vst3Plugin, util::fid_matches};
 
 /// Lowest VST3 virtual key code (`KEY_BACK` in the VST3 SDK
@@ -227,6 +229,22 @@ impl<P: Vst3Plugin> Class for RunLoopEventHandler<P> {
 }
 
 impl<P: Vst3Plugin> WrapperView<P> {
+    /// Runs one host-called entry point of this view; a panic faults the instance the view belongs
+    /// to and becomes `on_panic`.
+    // DELTON FORK DELTA: hqk-2
+    fn guard<R>(&self, entry: &'static str, on_panic: R, body: impl FnOnce() -> R) -> R {
+        guard_with(
+            entry,
+            move || {
+                if let Some(inner) = self.inner.upgrade() {
+                    inner.fault();
+                }
+                on_panic
+            },
+            body,
+        )
+    }
+
     pub fn new(inner: Weak<WrapperInner<P>>, editor: Weak<Mutex<P::Editor>>) -> Self {
         Self {
             inner,
@@ -351,6 +369,22 @@ impl<P: Vst3Plugin> WrapperView<P> {
 
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
 impl<P: Vst3Plugin> RunLoopEventHandler<P> {
+    /// Runs one host-called entry point of this handler; a panic faults the instance the handler
+    /// belongs to and becomes `on_panic`.
+    // DELTON FORK DELTA: hqk-2
+    fn guard<R>(&self, entry: &'static str, on_panic: R, body: impl FnOnce() -> R) -> R {
+        guard_with(
+            entry,
+            move || {
+                if let Some(inner) = self.inner.upgrade() {
+                    inner.fault();
+                }
+                on_panic
+            },
+            body,
+        )
+    }
+
     pub fn new(inner: Weak<WrapperInner<P>>, run_loop: ComPtr<IRunLoop>) -> ComWrapper<Self> {
         let mut sockets = [0i32; 2];
         assert_eq!(
@@ -424,448 +458,501 @@ impl<P: Vst3Plugin> RunLoopEventHandler<P> {
 impl<P: Vst3Plugin> IPlugViewTrait for WrapperView<P> {
     #[cfg(all(target_family = "unix", not(target_os = "macos")))]
     unsafe fn isPlatformTypeSupported(&self, type_: FIDString) -> tresult {
-        if unsafe { fid_matches(type_, kPlatformTypeX11EmbedWindowID) } {
-            kResultOk
-        } else {
-            crate::nice_debug_assert_failure!("Invalid window handle type: {:?}", unsafe {
-                CStr::from_ptr(type_)
-            });
-            kResultFalse
-        }
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::isPlatformTypeSupported", kResultFalse, || {
+            if unsafe { fid_matches(type_, kPlatformTypeX11EmbedWindowID) } {
+                kResultOk
+            } else {
+                crate::nice_debug_assert_failure!("Invalid window handle type: {:?}", unsafe {
+                    CStr::from_ptr(type_)
+                });
+                kResultFalse
+            }
+        })
     }
 
     #[cfg(target_os = "macos")]
     unsafe fn isPlatformTypeSupported(&self, type_: FIDString) -> tresult {
-        if unsafe { fid_matches(type_, kPlatformTypeNSView) } {
-            kResultOk
-        } else {
-            crate::nice_debug_assert_failure!("Invalid window handle type: {:?}", unsafe {
-                CStr::from_ptr(type_)
-            });
-            kResultFalse
-        }
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::isPlatformTypeSupported", kResultFalse, || {
+            if unsafe { fid_matches(type_, kPlatformTypeNSView) } {
+                kResultOk
+            } else {
+                crate::nice_debug_assert_failure!("Invalid window handle type: {:?}", unsafe {
+                    CStr::from_ptr(type_)
+                });
+                kResultFalse
+            }
+        })
     }
 
     #[cfg(target_os = "windows")]
     unsafe fn isPlatformTypeSupported(&self, type_: FIDString) -> tresult {
-        if unsafe { fid_matches(type_, kPlatformTypeHWND) } {
-            kResultOk
-        } else {
-            crate::nice_debug_assert_failure!("Invalid window handle type: {:?}", unsafe {
-                CStr::from_ptr(type_)
-            });
-            kResultFalse
-        }
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::isPlatformTypeSupported", kResultFalse, || {
+            if unsafe { fid_matches(type_, kPlatformTypeHWND) } {
+                kResultOk
+            } else {
+                crate::nice_debug_assert_failure!("Invalid window handle type: {:?}", unsafe {
+                    CStr::from_ptr(type_)
+                });
+                kResultFalse
+            }
+        })
     }
 
     unsafe fn attached(&self, parent: *mut c_void, type_: FIDString) -> tresult {
         check_null_ptr!(parent);
 
-        let Some(inner) = self.inner.upgrade() else {
-            return kResultFalse;
-        };
-
-        let mut window = inner.editor_window.borrow_mut();
-        if window.is_none() {
-            let parent_handle = if unsafe { fid_matches(type_, kPlatformTypeX11EmbedWindowID) } {
-                #[allow(clippy::unnecessary_cast)]
-                let w = parent as usize as c_ulong;
-                ParentWindowHandle::XlibWindow(w)
-            } else if unsafe { fid_matches(type_, kPlatformTypeNSView) } {
-                let w = NonNull::new(parent).unwrap();
-                ParentWindowHandle::AppKitNsView(w)
-            } else if unsafe { fid_matches(type_, kPlatformTypeHWND) } {
-                let w = NonZeroIsize::new(parent as isize).unwrap();
-                ParentWindowHandle::Win32Hwnd(w)
-            } else {
-                crate::nice_debug_assert_failure!("Unknown window handle type: {:?}", unsafe {
-                    CStr::from_ptr(type_)
-                });
-                return kInvalidArgument;
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::attached", kResultFalse, || {
+            let Some(inner) = self.inner.upgrade() else {
+                return kResultFalse;
             };
 
-            #[derive(Debug, Clone, Copy, thiserror::Error)]
-            enum ResizeError {
-                #[error("Failed to post window resize task")]
-                FailedToPostTask,
-                #[error("Attempted to close window when plugin was closed")]
-                PluginClosed,
-            }
+            let mut window = inner.editor_window.borrow_mut();
+            if window.is_none() {
+                let parent_handle = if unsafe { fid_matches(type_, kPlatformTypeX11EmbedWindowID) }
+                {
+                    #[allow(clippy::unnecessary_cast)]
+                    let w = parent as usize as c_ulong;
+                    ParentWindowHandle::XlibWindow(w)
+                } else if unsafe { fid_matches(type_, kPlatformTypeNSView) } {
+                    let w = NonNull::new(parent).unwrap();
+                    ParentWindowHandle::AppKitNsView(w)
+                } else if unsafe { fid_matches(type_, kPlatformTypeHWND) } {
+                    let w = NonZeroIsize::new(parent as isize).unwrap();
+                    ParentWindowHandle::Win32Hwnd(w)
+                } else {
+                    crate::nice_debug_assert_failure!("Unknown window handle type: {:?}", unsafe {
+                        CStr::from_ptr(type_)
+                    });
+                    return kInvalidArgument;
+                };
 
-            struct Vst3HostCallbacks<P: Vst3Plugin> {
-                inner: Weak<WrapperInner<P>>,
-            }
+                #[derive(Debug, Clone, Copy, thiserror::Error)]
+                enum ResizeError {
+                    #[error("Failed to post window resize task")]
+                    FailedToPostTask,
+                    #[error("Attempted to close window when plugin was closed")]
+                    PluginClosed,
+                }
 
-            impl<P: Vst3Plugin> HostCallbacks for Vst3HostCallbacks<P> {
-                fn request_resize(
-                    &mut self,
-                    new_size: Size,
-                    scale_factor: f64,
-                ) -> Result<(), Box<dyn Error>> {
-                    if let Some(inner) = self.inner.upgrade() {
-                        let view = inner.plug_view.read().clone().unwrap();
+                struct Vst3HostCallbacks<P: Vst3Plugin> {
+                    inner: Weak<WrapperInner<P>>,
+                }
 
-                        if let Err(task) = view.do_maybe_in_run_loop(Task::RequestResize {
-                            size: new_size,
-                            scale_factor,
-                        }) && !inner.schedule_gui(task)
-                        {
-                            return Err(ResizeError::FailedToPostTask.into());
+                impl<P: Vst3Plugin> HostCallbacks for Vst3HostCallbacks<P> {
+                    fn request_resize(
+                        &mut self,
+                        new_size: Size,
+                        scale_factor: f64,
+                    ) -> Result<(), Box<dyn Error>> {
+                        if let Some(inner) = self.inner.upgrade() {
+                            let view = inner.plug_view.read().clone().unwrap();
+
+                            if let Err(task) = view.do_maybe_in_run_loop(Task::RequestResize {
+                                size: new_size,
+                                scale_factor,
+                            }) && !inner.schedule_gui(task)
+                            {
+                                return Err(ResizeError::FailedToPostTask.into());
+                            }
+
+                            // We currently have no way to handle the host refusing to resize the
+                            // window since resizing must be done in the GUI thread.
+                            Ok(())
+                        } else {
+                            Err(ResizeError::PluginClosed.into())
                         }
+                    }
 
-                        // We currently have no way to handle the host refusing to resize the
-                        // window since resizing must be done in the GUI thread.
-                        Ok(())
-                    } else {
-                        Err(ResizeError::PluginClosed.into())
+                    fn destroyed(&mut self) {
+                        // TODO: Does VST3 have a way for a plugin to notify the host that its GUI
+                        // has been destroyed?
                     }
                 }
 
-                fn destroyed(&mut self) {
-                    // TODO: Does VST3 have a way for a plugin to notify the host that its GUI
-                    // has been destroyed?
-                }
-            }
-
-            let callbacks: Box<dyn HostCallbacks> = Box::new(Vst3HostCallbacks {
-                inner: Arc::downgrade(&inner),
-            });
-
-            struct Vst3HostMainThreadCaller<P: Vst3Plugin> {
-                // DELTON FORK DELTA: npgate-1: called from the editor's own threads
-                inner: crate::event_loop::GatedWeak<WrapperInner<P>>,
-            }
-
-            impl<P: Vst3Plugin> HostMainThreadCaller for Vst3HostMainThreadCaller<P> {
-                fn call_main_thread(&mut self) {
-                    if let Some(inner) = self.inner.upgrade() {
-                        let view = inner.plug_view.read().clone().unwrap();
-
-                        if let Err(task) = view.do_maybe_in_run_loop(Task::CallMainThread)
-                            && !inner.schedule_gui(task)
-                        {
-                            crate::nice_error!("Failed to post Task::CallMainThread");
-                        }
-                    }
-                }
-            }
-
-            let main_thread_caller: Box<dyn HostMainThreadCaller> =
-                Box::new(Vst3HostMainThreadCaller {
-                    inner: crate::event_loop::GatedWeak::new(
-                        Arc::downgrade(&inner),
-                        inner.lifetime_gate.clone(),
-                    ),
+                let callbacks: Box<dyn HostCallbacks> = Box::new(Vst3HostCallbacks {
+                    inner: Arc::downgrade(&inner),
                 });
 
-            let fallback_scale_factor = self.fallback_scale_factor.load().map(|s| s as f64);
+                struct Vst3HostMainThreadCaller<P: Vst3Plugin> {
+                    // DELTON FORK DELTA: npgate-1: called from the editor's own threads
+                    inner: crate::event_loop::GatedWeak<WrapperInner<P>>,
+                }
 
-            match self.editor.upgrade().unwrap().lock().spawn(
-                Some(parent_handle),
-                false,
-                fallback_scale_factor,
-                inner.clone().make_gui_context(),
-                Some(HostMethods {
-                    callbacks,
-                    main_thread_caller,
-                }),
-            ) {
-                Ok(editor_window) => match editor_window.handle.show(&editor_window.window) {
-                    Ok(()) => {
-                        *window = Some(Fragile::new(editor_window));
-                        inner.is_editor_open.store(true, Ordering::SeqCst);
-                        kResultOk
+                impl<P: Vst3Plugin> HostMainThreadCaller for Vst3HostMainThreadCaller<P> {
+                    fn call_main_thread(&mut self) {
+                        if let Some(inner) = self.inner.upgrade() {
+                            let view = inner.plug_view.read().clone().unwrap();
+
+                            if let Err(task) = view.do_maybe_in_run_loop(Task::CallMainThread)
+                                && !inner.schedule_gui(task)
+                            {
+                                crate::nice_error!("Failed to post Task::CallMainThread");
+                            }
+                        }
                     }
+                }
+
+                let main_thread_caller: Box<dyn HostMainThreadCaller> =
+                    Box::new(Vst3HostMainThreadCaller {
+                        inner: crate::event_loop::GatedWeak::new(
+                            Arc::downgrade(&inner),
+                            inner.lifetime_gate.clone(),
+                        ),
+                    });
+
+                let fallback_scale_factor = self.fallback_scale_factor.load().map(|s| s as f64);
+
+                match self.editor.upgrade().unwrap().lock().spawn(
+                    Some(parent_handle),
+                    false,
+                    fallback_scale_factor,
+                    inner.clone().make_gui_context(),
+                    Some(HostMethods {
+                        callbacks,
+                        main_thread_caller,
+                    }),
+                ) {
+                    Ok(editor_window) => match editor_window.handle.show(&editor_window.window) {
+                        Ok(()) => {
+                            *window = Some(Fragile::new(editor_window));
+                            inner.is_editor_open.store(true, Ordering::SeqCst);
+                            kResultOk
+                        }
+                        Err(e) => {
+                            crate::nice_error!("Failed to show editor: {}", e);
+                            kResultFalse
+                        }
+                    },
                     Err(e) => {
-                        crate::nice_error!("Failed to show editor: {}", e);
+                        crate::nice_error!("Failed to create editor: {}", e);
                         kResultFalse
                     }
-                },
-                Err(e) => {
-                    crate::nice_error!("Failed to create editor: {}", e);
-                    kResultFalse
                 }
-            }
-        } else {
-            #[cfg(debug_assertions)]
-            crate::nice_warn!("Host tried to attach editor while the editor is already attached");
+            } else {
+                #[cfg(debug_assertions)]
+                crate::nice_warn!(
+                    "Host tried to attach editor while the editor is already attached"
+                );
 
-            kResultFalse
-        }
+                kResultFalse
+            }
+        })
     }
 
     unsafe fn removed(&self) -> tresult {
-        let Some(inner) = self.inner.upgrade() else {
-            return kResultFalse;
-        };
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::removed", kResultFalse, || {
+            let Some(inner) = self.inner.upgrade() else {
+                return kResultFalse;
+            };
 
-        let mut editor_handle = inner.editor_window.borrow_mut();
-        if editor_handle.is_some() {
-            inner.is_editor_open.store(false, Ordering::SeqCst);
-            *editor_handle = None;
+            let mut editor_handle = inner.editor_window.borrow_mut();
+            if editor_handle.is_some() {
+                inner.is_editor_open.store(false, Ordering::SeqCst);
+                *editor_handle = None;
 
-            kResultOk
-        } else {
-            #[cfg(debug_assertions)]
-            crate::nice_warn!("Host tried to remove the editor without an active editor");
+                kResultOk
+            } else {
+                #[cfg(debug_assertions)]
+                crate::nice_warn!("Host tried to remove the editor without an active editor");
 
-            kResultFalse
-        }
+                kResultFalse
+            }
+        })
     }
 
     unsafe fn onWheel(&self, _distance: f32) -> tresult {
-        // We'll let the plugin use the OS' input mechanisms because not all DAWs (or very few
-        // actually) implement these functions
-        kNotImplemented
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::onWheel", kResultFalse, || {
+            // We'll let the plugin use the OS' input mechanisms because not all DAWs (or very few
+            // actually) implement these functions
+            kNotImplemented
+        })
     }
 
     unsafe fn onKeyDown(&self, _key: char16, key_code: int16, modifiers: int16) -> tresult {
-        self.dispatch_virtual_key(key_code, true, modifiers)
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::onKeyDown", kResultFalse, || {
+            self.dispatch_virtual_key(key_code, true, modifiers)
+        })
     }
 
     unsafe fn onKeyUp(&self, _key: char16, key_code: int16, modifiers: int16) -> tresult {
-        self.dispatch_virtual_key(key_code, false, modifiers)
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::onKeyUp", kResultFalse, || {
+            self.dispatch_virtual_key(key_code, false, modifiers)
+        })
     }
 
     unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
         check_null_ptr!(size);
 
-        let Some(editor) = self.editor.upgrade() else {
-            return kResultFalse;
-        };
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::getSize", kResultFalse, || {
+            let Some(editor) = self.editor.upgrade() else {
+                return kResultFalse;
+            };
 
-        let size = unsafe { &mut *size };
+            let size = unsafe { &mut *size };
 
-        // TODO: This is technically incorrect during resizing, this should still report the old
-        //       size until `.on_size()` has been called. We should probably only bother fixing this
-        //       if it turns out to be an issue.
-        let editor_size = editor.lock().size();
+            // TODO: This is technically incorrect during resizing, this should still report the old
+            //       size until `.on_size()` has been called. We should probably only bother fixing this
+            //       if it turns out to be an issue.
+            let editor_size = editor.lock().size();
 
-        size.left = 0;
-        size.right = editor_size.width as i32;
-        size.top = 0;
-        size.bottom = editor_size.height as i32;
+            size.left = 0;
+            size.right = editor_size.width as i32;
+            size.top = 0;
+            size.bottom = editor_size.height as i32;
 
-        kResultOk
+            kResultOk
+        })
     }
 
     unsafe fn onSize(&self, new_size: *mut ViewRect) -> tresult {
         check_null_ptr!(new_size);
 
-        let Some(inner) = self.inner.upgrade() else {
-            return kResultFalse;
-        };
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::onSize", kResultFalse, || {
+            let Some(inner) = self.inner.upgrade() else {
+                return kResultFalse;
+            };
 
-        // The host is telling us the view's new frame (after honoring an earlier
-        // `request_resize()`, or because the user dragged a host resize handle).
-        let width = unsafe { (*new_size).right - (*new_size).left };
-        let height = unsafe { (*new_size).bottom - (*new_size).top };
-        if width <= 0 || height <= 0 {
-            return kResultFalse;
-        }
-
-        let size = NativeSize {
-            width: width as u32,
-            height: height as u32,
-        };
-
-        // Apply the new size to the editor. Editors that don't support being
-        // resized return `false` from `set_size()`, in which case we tell the
-        // host we couldn't honor it.
-        if let Some(editor_window) = inner.editor_window.borrow().as_ref() {
-            let editor_window = editor_window.get();
-
-            if let Err(e) = editor_window.handle.set_size(size, &editor_window.window) {
-                crate::nice_error!("Failed to resize window to {:?}: {}", size, e);
-                kResultFalse
-            } else {
-                kResultOk
+            // The host is telling us the view's new frame (after honoring an earlier
+            // `request_resize()`, or because the user dragged a host resize handle).
+            let width = unsafe { (*new_size).right - (*new_size).left };
+            let height = unsafe { (*new_size).bottom - (*new_size).top };
+            if width <= 0 || height <= 0 {
+                return kResultFalse;
             }
-        } else {
-            kResultFalse
-        }
+
+            let size = NativeSize {
+                width: width as u32,
+                height: height as u32,
+            };
+
+            // Apply the new size to the editor. Editors that don't support being
+            // resized return `false` from `set_size()`, in which case we tell the
+            // host we couldn't honor it.
+            if let Some(editor_window) = inner.editor_window.borrow().as_ref() {
+                let editor_window = editor_window.get();
+
+                if let Err(e) = editor_window.handle.set_size(size, &editor_window.window) {
+                    crate::nice_error!("Failed to resize window to {:?}: {}", size, e);
+                    kResultFalse
+                } else {
+                    kResultOk
+                }
+            } else {
+                kResultFalse
+            }
+        })
     }
 
     unsafe fn onFocus(&self, _state: TBool) -> tresult {
-        kNotImplemented
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::onFocus", kResultFalse, || kNotImplemented)
     }
 
     unsafe fn setFrame(&self, frame: *mut IPlugFrame) -> tresult {
-        let Some(inner) = self.inner.upgrade() else {
-            return kResultFalse;
-        };
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::setFrame", kResultFalse, || {
+            let Some(inner) = self.inner.upgrade() else {
+                return kResultFalse;
+            };
 
-        #[cfg(not(all(target_family = "unix", not(target_os = "macos"))))]
-        let _ = inner;
+            #[cfg(not(all(target_family = "unix", not(target_os = "macos"))))]
+            let _ = inner;
 
-        match unsafe { ComRef::from_raw(frame) } {
-            Some(frame) => {
-                // On Linux the host will expose another interface that lets us run code on the
-                // host's GUI thread. REAPER will segfault when we don't do this for resizes.
-                #[cfg(all(target_family = "unix", not(target_os = "macos")))]
-                {
-                    *self.run_loop_event_handler.write() = frame
-                        .cast()
-                        .map(|run_loop| RunLoopEventHandler::new(Arc::downgrade(&inner), run_loop));
+            match unsafe { ComRef::from_raw(frame) } {
+                Some(frame) => {
+                    // On Linux the host will expose another interface that lets us run code on the
+                    // host's GUI thread. REAPER will segfault when we don't do this for resizes.
+                    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+                    {
+                        *self.run_loop_event_handler.write() = frame.cast().map(|run_loop| {
+                            RunLoopEventHandler::new(Arc::downgrade(&inner), run_loop)
+                        });
+                    }
+                    *self.plug_frame.write() = Some(frame.to_com_ptr());
                 }
-                *self.plug_frame.write() = Some(frame.to_com_ptr());
-            }
-            None => {
-                #[cfg(all(target_family = "unix", not(target_os = "macos")))]
-                {
-                    *self.run_loop_event_handler.write() = None;
+                None => {
+                    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+                    {
+                        *self.run_loop_event_handler.write() = None;
+                    }
+                    *self.plug_frame.write() = None;
                 }
-                *self.plug_frame.write() = None;
             }
-        }
 
-        kResultOk
+            kResultOk
+        })
     }
 
     unsafe fn canResize(&self) -> tresult {
-        let Some(editor) = self.editor.upgrade() else {
-            return kResultFalse;
-        };
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::canResize", kResultFalse, || {
+            let Some(editor) = self.editor.upgrade() else {
+                return kResultFalse;
+            };
 
-        // The editor decides whether it's resizable via `Editor::resize_hint()`.
-        if editor.lock().resize_hint().can_resize {
-            kResultOk
-        } else {
-            kResultFalse
-        }
+            // The editor decides whether it's resizable via `Editor::resize_hint()`.
+            if editor.lock().resize_hint().can_resize {
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        })
     }
 
     unsafe fn checkSizeConstraint(&self, rect: *mut ViewRect) -> tresult {
         check_null_ptr!(rect);
 
-        let (width, height) =
-            unsafe { ((*rect).right - (*rect).left, (*rect).bottom - (*rect).top) };
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IPlugView::checkSizeConstraint", kResultFalse, || {
+            let (width, height) =
+                unsafe { ((*rect).right - (*rect).left, (*rect).bottom - (*rect).top) };
 
-        if width <= 0 || height <= 0 {
-            return kResultFalse;
-        }
+            if width <= 0 || height <= 0 {
+                return kResultFalse;
+            }
 
-        let Some(inner) = self.inner.upgrade() else {
-            return kResultFalse;
-        };
+            let Some(inner) = self.inner.upgrade() else {
+                return kResultFalse;
+            };
 
-        let size = NativeSize {
-            width: width as u32,
-            height: height as u32,
-        };
+            let size = NativeSize {
+                width: width as u32,
+                height: height as u32,
+            };
 
-        if let Some(editor_window) = inner.editor_window.borrow().as_ref() {
-            let editor_window = editor_window.get();
+            if let Some(editor_window) = inner.editor_window.borrow().as_ref() {
+                let editor_window = editor_window.get();
 
-            if let Some(adjusted_size) = editor_window
-                .handle
-                .adjust_size(size, &editor_window.window)
-            {
-                if adjusted_size == size {
-                    kResultOk
-                } else {
-                    unsafe {
-                        (*rect).right = (*rect).left + adjusted_size.width as i32;
-                        (*rect).bottom = (*rect).top + adjusted_size.height as i32;
+                if let Some(adjusted_size) = editor_window
+                    .handle
+                    .adjust_size(size, &editor_window.window)
+                {
+                    if adjusted_size == size {
+                        kResultOk
+                    } else {
+                        unsafe {
+                            (*rect).right = (*rect).left + adjusted_size.width as i32;
+                            (*rect).bottom = (*rect).top + adjusted_size.height as i32;
+                        }
+
+                        kResultOk
                     }
-
-                    kResultOk
+                } else {
+                    kResultFalse
                 }
             } else {
                 kResultFalse
             }
-        } else {
-            kResultFalse
-        }
+        })
     }
 }
 
 impl<P: Vst3Plugin> IPlugViewContentScaleSupportTrait for WrapperView<P> {
     unsafe fn setContentScaleFactor(&self, scale_factor: ScaleFactor) -> tresult {
-        let Some(inner) = self.inner.upgrade() else {
-            return kResultFalse;
-        };
+        // DELTON FORK DELTA: hqk-2
+        self.guard(
+            "IPlugViewContentScaleSupport::setContentScaleFactor",
+            kResultFalse,
+            || {
+                let Some(inner) = self.inner.upgrade() else {
+                    return kResultFalse;
+                };
 
-        // TODO: So apparently Ableton Live doesn't call this function. Right now we'll hardcode the
-        //       default scale to 1.0 on Linux and Windows since we can't easily get the scale from
-        //       baseview. A better alternative would be to do the fallback DPI scale detection
-        //       within nice-plug itself. Then we can still only use baseview's system scale policy
-        //       on macOS and both the editor implementation and the wrappers would know about the
-        //       correct scale.
+                // TODO: So apparently Ableton Live doesn't call this function. Right now we'll hardcode the
+                //       default scale to 1.0 on Linux and Windows since we can't easily get the scale from
+                //       baseview. A better alternative would be to do the fallback DPI scale detection
+                //       within nice-plug itself. Then we can still only use baseview's system scale policy
+                //       on macOS and both the editor implementation and the wrappers would know about the
+                //       correct scale.
 
-        if !scale_factor.is_finite() || !scale_factor.is_sign_positive() {
-            return kResultFalse;
-        }
+                if !scale_factor.is_finite() || !scale_factor.is_sign_positive() {
+                    return kResultFalse;
+                }
 
-        if let Some(editor_window) = inner.editor_window.borrow().as_ref() {
-            let editor_window = editor_window.get();
-            if let Err(e) = editor_window
-                .handle
-                .set_fallback_scale_factor(scale_factor as f64, &editor_window.window)
-            {
-                crate::nice_error!("Failed to set suggested scale factor: {}", e);
-                kResultFalse
-            } else {
-                self.fallback_scale_factor.store(Some(scale_factor));
-                kResultOk
-            }
-        } else {
-            // DELTON FORK DELTA: a scale set before the window exists (the VST3 spec allows it).
-            // `getSize` must reflect it, so the editor has to agree to take it.
-            let accepted = match self.editor.upgrade() {
-                Some(editor) => editor
-                    .lock()
-                    .set_scale_factor_before_spawn(scale_factor as f64),
-                None => false,
-            };
-            if accepted {
-                self.fallback_scale_factor.store(Some(scale_factor));
-                kResultOk
-            } else {
-                kResultFalse
-            }
-        }
+                if let Some(editor_window) = inner.editor_window.borrow().as_ref() {
+                    let editor_window = editor_window.get();
+                    if let Err(e) = editor_window
+                        .handle
+                        .set_fallback_scale_factor(scale_factor as f64, &editor_window.window)
+                    {
+                        crate::nice_error!("Failed to set suggested scale factor: {}", e);
+                        kResultFalse
+                    } else {
+                        self.fallback_scale_factor.store(Some(scale_factor));
+                        kResultOk
+                    }
+                } else {
+                    // DELTON FORK DELTA: a scale set before the window exists (the VST3 spec allows it).
+                    // `getSize` must reflect it, so the editor has to agree to take it.
+                    let accepted = match self.editor.upgrade() {
+                        Some(editor) => editor
+                            .lock()
+                            .set_scale_factor_before_spawn(scale_factor as f64),
+                        None => false,
+                    };
+                    if accepted {
+                        self.fallback_scale_factor.store(Some(scale_factor));
+                        kResultOk
+                    } else {
+                        kResultFalse
+                    }
+                }
+            },
+        )
     }
 }
 
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
 impl<P: Vst3Plugin> IEventHandlerTrait for RunLoopEventHandler<P> {
     unsafe fn onFDIsSet(&self, _fd: FileDescriptor) {
-        // There should be a one-to-one correlation to bytes being written to `self.socket_read_fd`
-        // and events being pushed to `self.tasks`, but because the process of pushing a task and
-        // notifying this thread through the socket is not atomic we can't reliably just read a byte
-        // from this socket for every task we process. For instance, if `Self::post_task()` gets
-        // called while this loop is already running, it could happen that we pop and execute the
-        // task before the byte gets written to the socket. To avoid this, we'll clear the socket
-        // upfront, and then execute the tasks afterwards. If this situation does happen, then the
-        // worst thing that can happen is that this function is called a second time while
-        // `self.tasks()` is already empty.
-        let mut notify_value = [0; 32];
-        loop {
-            let read_result = unsafe {
-                libc::read(
-                    self.socket_read_fd,
-                    &mut notify_value as *mut _ as *mut c_void,
-                    std::mem::size_of_val(&notify_value),
-                )
-            };
+        // DELTON FORK DELTA: hqk-2
+        self.guard("IEventHandler::onFDIsSet", (), || {
+            // There should be a one-to-one correlation to bytes being written to `self.socket_read_fd`
+            // and events being pushed to `self.tasks`, but because the process of pushing a task and
+            // notifying this thread through the socket is not atomic we can't reliably just read a byte
+            // from this socket for every task we process. For instance, if `Self::post_task()` gets
+            // called while this loop is already running, it could happen that we pop and execute the
+            // task before the byte gets written to the socket. To avoid this, we'll clear the socket
+            // upfront, and then execute the tasks afterwards. If this situation does happen, then the
+            // worst thing that can happen is that this function is called a second time while
+            // `self.tasks()` is already empty.
+            let mut notify_value = [0; 32];
+            loop {
+                let read_result = unsafe {
+                    libc::read(
+                        self.socket_read_fd,
+                        &mut notify_value as *mut _ as *mut c_void,
+                        std::mem::size_of_val(&notify_value),
+                    )
+                };
 
-            // If after the first loop the socket contains no more data, then the `read()` call will
-            // return -1 and `errno` will have been set to `EAGAIN`
-            if read_result <= 0 {
-                break;
+                // If after the first loop the socket contains no more data, then the `read()` call will
+                // return -1 and `errno` will have been set to `EAGAIN`
+                if read_result <= 0 {
+                    break;
+                }
             }
-        }
 
-        self.notified.store(false, Ordering::SeqCst);
+            self.notified.store(false, Ordering::SeqCst);
 
-        // This gets called from the host's UI thread because we wrote some bytes to the Unix domain
-        // socket. We'll read that data from the socket again just to make REAPER happy.
-        while let Some(task) = self.tasks.pop() {
-            if let Some(inner) = self.inner.upgrade() {
-                inner.execute(task, true);
+            // This gets called from the host's UI thread because we wrote some bytes to the Unix domain
+            // socket. We'll read that data from the socket again just to make REAPER happy.
+            while let Some(task) = self.tasks.pop() {
+                if let Some(inner) = self.inner.upgrade() {
+                    inner.execute(task, true);
+                }
             }
-        }
+        })
     }
 }
 

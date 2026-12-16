@@ -50,6 +50,8 @@ use crate::event_loop::{EventLoop, GatedWeak, LifetimeGate, MainThreadExecutor, 
 use crate::util::permit_alloc;
 use crate::wrapper::state;
 use crate::wrapper::util::buffer_management::BufferManager;
+// DELTON FORK DELTA: hqk-2
+use crate::wrapper::util::guard::guard_with;
 use crate::wrapper::util::hash_param_id;
 // DELTON FORK DELTA: hpre-1
 use crate::wrapper::util::notice_flag::NoticeFlag;
@@ -180,6 +182,10 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     /// Whether `setActive(true)` succeeded and `setActive(false)` has not been called since.
     /// `process` outputs silence while this is false (STATUS 142).
     pub is_activated: AtomicBool,
+    /// Set the first time a panic is caught at one of this instance's entry points. From then on
+    /// the instance is silent and refuses `setActive(true)`, until the host destroys it.
+    // DELTON FORK DELTA: hqk-2
+    pub faulted: AtomicBool,
     /// The current audio IO layout. Modified through `IAudioProcessor::setBusArrangements()` after
     /// matching the proposed bus arrangement to one of the supported ones. The plugin's first audio
     /// IO layout is chosen as the default. Because of the way VST3 works it's not possible to
@@ -466,6 +472,41 @@ impl<P: Vst3Plugin> HostNoticeSink for Vst3HostNotices<P> {
 }
 
 impl<P: Vst3Plugin> WrapperInner<P> {
+    /// Marks this instance faulted after a panic at the plugin boundary. Never cleared.
+    // DELTON FORK DELTA: hqk-2
+    pub fn fault(&self) {
+        if !self.faulted.swap(true, Ordering::SeqCst) {
+            crate::nice_error!(
+                "this plugin instance is faulted after a panic at the plugin boundary: its audio is silent until the host removes it"
+            );
+        }
+    }
+
+    /// Runs one host-called entry point of this instance; a panic faults the instance and becomes
+    /// `on_panic`.
+    // DELTON FORK DELTA: hqk-2
+    pub fn guard<R>(&self, entry: &'static str, on_panic: R, body: impl FnOnce() -> R) -> R {
+        self.guard_with(entry, move || on_panic, body)
+    }
+
+    /// As [`Self::guard`], with the fallback computed only after a panic.
+    // DELTON FORK DELTA: hqk-2
+    pub fn guard_with<R>(
+        &self,
+        entry: &'static str,
+        on_panic: impl FnOnce() -> R,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        guard_with(
+            entry,
+            || {
+                self.fault();
+                on_panic()
+            },
+            body,
+        )
+    }
+
     #[allow(unused_unsafe)]
     pub fn new() -> Arc<Self> {
         let mut plugin = P::default();
@@ -628,6 +669,8 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             is_processing: AtomicBool::new(false),
             // DELTON FORK DELTA
             is_activated: AtomicBool::new(false),
+            // DELTON FORK DELTA: hqk-2
+            faulted: AtomicBool::new(false),
             // Some hosts, like the current version of Bitwig and Ardour at the time of writing,
             // will try using the plugin's default not yet initialized bus arrangement. Because of
             // that, we'll always initialize this configuration even before the host requests a

@@ -86,6 +86,9 @@ unsafe_standalone_dpi_fix = []
 # For an explanation on why denormal numbers are a problem, see:
 # https://mu.krj.st/denormal/
 unsafe_flush_denormals = []
+# DELTON FORK DELTA: hqk-2. For test hosts: makes one named entry point panic once, inside its guard,
+# to test containment. Never enable in a shipped build.
+panic-probe = []
 
 [dependencies]
 nice-plug-derive = { path = "../nice-plug-derive", version = "0.1.2" }

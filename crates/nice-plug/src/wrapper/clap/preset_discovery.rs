@@ -13,6 +13,8 @@ use clap_sys::factory::preset_discovery::{
 use clap_sys::timestamp::{CLAP_TIMESTAMP_UNKNOWN, clap_timestamp};
 use clap_sys::universal_plugin_id::clap_universal_plugin_id;
 use clap_sys::version::CLAP_VERSION;
+// DELTON FORK DELTA: hqk-2
+use crate::wrapper::util::guard::guard;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -203,25 +205,35 @@ impl PresetDiscoveryFactory {
 }
 
 unsafe extern "C" fn factory_count(factory: *const clap_preset_discovery_factory) -> u32 {
-    if factory.is_null() {
-        return 0;
-    }
-    let factory = unsafe { &*(factory as *const PresetDiscoveryFactory) };
-    factory.providers.len() as u32
+    // DELTON FORK DELTA: hqk-2
+    guard("clap_preset_discovery_factory.count", 0, || {
+        if factory.is_null() {
+            return 0;
+        }
+        let factory = unsafe { &*(factory as *const PresetDiscoveryFactory) };
+        factory.providers.len() as u32
+    })
 }
 
 unsafe extern "C" fn factory_get_descriptor(
     factory: *const clap_preset_discovery_factory,
     index: u32,
 ) -> *const clap_preset_discovery_provider_descriptor {
-    if factory.is_null() {
-        return ptr::null();
-    }
-    let factory = unsafe { &*(factory as *const PresetDiscoveryFactory) };
-    match factory.providers.get(index as usize) {
-        Some(entry) => &entry.descriptor,
-        None => ptr::null(),
-    }
+    // DELTON FORK DELTA: hqk-2
+    guard(
+        "clap_preset_discovery_factory.get_descriptor",
+        ptr::null(),
+        || {
+            if factory.is_null() {
+                return ptr::null();
+            }
+            let factory = unsafe { &*(factory as *const PresetDiscoveryFactory) };
+            match factory.providers.get(index as usize) {
+                Some(entry) => &entry.descriptor,
+                None => ptr::null(),
+            }
+        },
+    )
 }
 
 unsafe extern "C" fn factory_create(
@@ -229,37 +241,40 @@ unsafe extern "C" fn factory_create(
     indexer: *const clap_preset_discovery_indexer,
     provider_id: *const c_char,
 ) -> *const clap_preset_discovery_provider {
-    if factory.is_null() || indexer.is_null() || provider_id.is_null() {
-        return ptr::null();
-    }
-    let factory = unsafe { &*(factory as *const PresetDiscoveryFactory) };
-    let provider_id = unsafe { CStr::from_ptr(provider_id) };
-    let Some(entry) = factory
-        .providers
-        .iter()
-        .find(|entry| entry.id.as_c_str() == provider_id)
-    else {
-        return ptr::null();
-    };
+    // DELTON FORK DELTA: hqk-2
+    guard("clap_preset_discovery_factory.create", ptr::null(), || {
+        if factory.is_null() || indexer.is_null() || provider_id.is_null() {
+            return ptr::null();
+        }
+        let factory = unsafe { &*(factory as *const PresetDiscoveryFactory) };
+        let provider_id = unsafe { CStr::from_ptr(provider_id) };
+        let Some(entry) = factory
+            .providers
+            .iter()
+            .find(|entry| entry.id.as_c_str() == provider_id)
+        else {
+            return ptr::null();
+        };
 
-    let provider = Box::new(Provider {
-        raw: clap_preset_discovery_provider {
-            desc: &entry.descriptor,
-            provider_data: ptr::null_mut(),
-            init: Some(provider_init),
-            destroy: Some(provider_destroy),
-            get_metadata: Some(provider_get_metadata),
-            get_extension: Some(provider_get_extension),
-        },
-        entry,
-        indexer,
-    });
-    let provider = Box::into_raw(provider);
-    // `provider_data` points back at the whole provider, so the vtable functions find the entry.
-    unsafe { (*provider).raw.provider_data = provider.cast() };
-    // DELTON FORK DELTA: hqk-1
-    live_providers().push(provider as usize);
-    provider.cast()
+        let provider = Box::new(Provider {
+            raw: clap_preset_discovery_provider {
+                desc: &entry.descriptor,
+                provider_data: ptr::null_mut(),
+                init: Some(provider_init),
+                destroy: Some(provider_destroy),
+                get_metadata: Some(provider_get_metadata),
+                get_extension: Some(provider_get_extension),
+            },
+            entry,
+            indexer,
+        });
+        let provider = Box::into_raw(provider);
+        // `provider_data` points back at the whole provider, so the vtable functions find the entry.
+        unsafe { (*provider).raw.provider_data = provider.cast() };
+        // DELTON FORK DELTA: hqk-1
+        live_providers().push(provider as usize);
+        provider.cast()
+    })
 }
 
 /// The addresses of the providers this process created and the host has not destroyed yet. A host
@@ -354,10 +369,13 @@ unsafe extern "C" fn provider_init(provider: *const clap_preset_discovery_provid
 unsafe extern "C" fn provider_destroy(provider: *const clap_preset_discovery_provider) {
     // DELTON FORK DELTA: hqk-1: only a provider that is still live is freed; the address is
     // compared, never read through, so a second destroy is a no-op.
-    if !forget_live_provider(provider as usize) {
-        return;
-    }
-    drop(unsafe { Box::from_raw(provider as *mut Provider) });
+    // DELTON FORK DELTA: hqk-2
+    guard("clap_preset_discovery_provider.destroy", (), || {
+        if !forget_live_provider(provider as usize) {
+            return;
+        }
+        drop(unsafe { Box::from_raw(provider as *mut Provider) });
+    })
 }
 
 /// Tell the receiver a file is not a preset of this plugin.

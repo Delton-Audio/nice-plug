@@ -90,6 +90,13 @@ pub mod wrapper;
 
 mod event_loop;
 
+// DELTON FORK DELTA: hqk-2
+/// For test hosts: arm one named entry point to panic once, to test that the plugin boundary
+/// contains it. Both functions do nothing without the `panic-probe` feature.
+pub mod panic_probe {
+    pub use crate::wrapper::util::panic_probe::{arm, fire};
+}
+
 // This is also re-exported from the prelude but since the other export entry points are macros and
 // macros are always accessible from the crate's root, it seems like a good idea to keep the
 // symmetry and also export this function in the same places
