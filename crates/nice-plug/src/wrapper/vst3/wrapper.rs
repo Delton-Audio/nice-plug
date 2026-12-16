@@ -1650,7 +1650,40 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
 
                     // The buffer manager preallocated buffer slices for all the IO and storage for
                     // any axuiliary inputs.
-                    let mut buffer_manager = self.inner.buffer_manager.borrow_mut();
+                    // DELTON FORK DELTA: hqk-1 (DEFECTS 488)
+                    let Ok(mut buffer_manager) = self.inner.buffer_manager.try_borrow_mut() else {
+                        // A `setActive(true)` on another thread is rebuilding the manager. Unlike
+                        // CLAP there is no error return: a host may play whatever is in the buffer
+                        // after one, and silence is the safe block.
+                        crate::nice_error!(
+                            "Host tried to activate/deactivate plugin while process method is \
+                             still running"
+                        );
+
+                        if data.numSamples > 0 && !data.outputs.is_null() && data.numOutputs > 0 {
+                            for bus_idx in 0..data.numOutputs as usize {
+                                let bus = unsafe { &*data.outputs.add(bus_idx) };
+                                let channels = unsafe { bus.__field0.channelBuffers32 };
+                                if channels.is_null() {
+                                    continue;
+                                }
+                                for channel_idx in 0..bus.numChannels.max(0) as usize {
+                                    let samples = unsafe { *channels.add(channel_idx) };
+                                    if !samples.is_null() {
+                                        unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                samples,
+                                                data.numSamples as usize,
+                                            )
+                                        }
+                                        .fill(0.0);
+                                    }
+                                }
+                            }
+                        }
+
+                        return kResultOk;
+                    };
                     let buffers = unsafe {
                         buffer_manager.create_buffers(block_start, block_len, |buffer_source| {
                             if data.numOutputs > 0

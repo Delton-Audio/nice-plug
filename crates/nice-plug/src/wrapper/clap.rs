@@ -150,6 +150,21 @@ macro_rules! nice_export_clap {
                 if plugin_id.is_null() {
                     return ::std::ptr::null();
                 }
+                // DELTON FORK DELTA: hqk-1: a NULL host, or one with a NULL base function, is
+                // refused here instead of panicking in the wrapper later.
+                if host.is_null() {
+                    return ::std::ptr::null();
+                }
+                {
+                    let host = unsafe { &*host };
+                    if host.get_extension.is_none()
+                        || host.request_restart.is_none()
+                        || host.request_process.is_none()
+                        || host.request_callback.is_none()
+                    {
+                        return ::std::ptr::null();
+                    }
+                }
                 let plugin_id_cstr = unsafe { CStr::from_ptr(plugin_id) };
 
                 // This isn't great, but we'll just assume that `$plugin_ids` and the descriptors

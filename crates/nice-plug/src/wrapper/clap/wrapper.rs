@@ -3140,9 +3140,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                     PluginClosed,
                 }
 
+                // DELTON FORK DELTA: hqk-1 (DEFECTS 492): a host that does not offer `clap.gui` still
+                // gets an editor; it just cannot be asked for anything.
                 struct ClapHostCallbacks<P: ClapPlugin> {
                     wrapper: Weak<Wrapper<P>>,
-                    host_gui: ClapPtr<clap_host_gui>,
+                    host_gui: Option<ClapPtr<clap_host_gui>>,
                 }
 
                 impl<P: ClapPlugin> HostCallbacks for ClapHostCallbacks<P> {
@@ -3151,13 +3153,16 @@ impl<P: ClapPlugin> Wrapper<P> {
                         new_size: Size,
                         scale_factor: f64,
                     ) -> Result<(), Box<dyn Error>> {
+                        let Some(host_gui) = &self.host_gui else {
+                            return Err(ResizeError::HostRefusedSize(new_size).into());
+                        };
                         if let Some(wrapper) = self.wrapper.upgrade() {
                             use nice_plug_core::editor::dpi::NativeSize;
 
                             let native_size = NativeSize::from_size(new_size, scale_factor);
 
                             if unsafe_clap_call! {
-                                &*self.host_gui=>request_resize(
+                                &**host_gui=>request_resize(
                                     &*wrapper.host_callback,
                                     native_size.width,
                                     native_size.height,
@@ -3173,9 +3178,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                     }
 
                     fn destroyed(&mut self) {
-                        if let Some(wrapper) = self.wrapper.upgrade() {
+                        if let (Some(wrapper), Some(host_gui)) =
+                            (self.wrapper.upgrade(), &self.host_gui)
+                        {
                             unsafe_clap_call! {
-                                &*self.host_gui=>closed(
+                                &**host_gui=>closed(
                                     &*wrapper.host_callback,
                                     true,
                                 )
@@ -3186,7 +3193,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                 let callbacks: Box<dyn HostCallbacks> = Box::new(ClapHostCallbacks {
                     wrapper: wrapper.this.borrow().clone(),
-                    host_gui: ClapPtr::clone(wrapper.host_gui.borrow().as_ref().unwrap()),
+                    host_gui: wrapper.host_gui.borrow().clone(),
                 });
 
                 struct ClapHostMainThreadCaller<P: ClapPlugin> {
@@ -3608,7 +3615,9 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data }, param_info);
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
 
-        if param_index > unsafe { Self::ext_params_count(plugin) } {
+        // DELTON FORK DELTA: hqk-1: this was a greater-than check, which let index == count through to
+        // the index below (DEFECTS 487); the VST3 twin was fixed in hpre-3.
+        if param_index >= unsafe { Self::ext_params_count(plugin) } {
             return false;
         }
 
@@ -4239,18 +4248,99 @@ unsafe fn silence_outputs(process: &clap_process) {
     }
 }
 
-unsafe fn query_host_extension<T>(
+/// A host extension struct whose function pointers this wrapper calls.
+// DELTON FORK DELTA: hqk-1
+trait HostExtension {
+    /// Every function pointer this wrapper calls on the struct is set.
+    fn is_complete(&self) -> bool;
+}
+
+/// `request_resize` and `closed`.
+#[cfg(feature = "editor")]
+impl HostExtension for clap_host_gui {
+    fn is_complete(&self) -> bool {
+        self.request_resize.is_some() && self.closed.is_some()
+    }
+}
+
+/// `get`.
+#[cfg(feature = "editor")]
+impl HostExtension for clap_host_track_info {
+    fn is_complete(&self) -> bool {
+        self.get.is_some()
+    }
+}
+
+/// `changed`.
+impl HostExtension for clap_host_latency {
+    fn is_complete(&self) -> bool {
+        self.changed.is_some()
+    }
+}
+
+/// `rescan` and `request_flush`.
+impl HostExtension for clap_host_params {
+    fn is_complete(&self) -> bool {
+        self.rescan.is_some() && self.request_flush.is_some()
+    }
+}
+
+/// `mark_dirty`.
+impl HostExtension for clap_host_state {
+    fn is_complete(&self) -> bool {
+        self.mark_dirty.is_some()
+    }
+}
+
+/// `changed`.
+impl HostExtension for clap_host_voice_info {
+    fn is_complete(&self) -> bool {
+        self.changed.is_some()
+    }
+}
+
+/// `is_main_thread` (called) and `is_audio_thread` (CLAP requires both, so a half one is treated as
+/// absent and the wrapper falls back to its creating-thread check).
+impl HostExtension for clap_host_thread_check {
+    fn is_complete(&self) -> bool {
+        self.is_main_thread.is_some() && self.is_audio_thread.is_some()
+    }
+}
+
+/// `loaded` and `on_error`.
+impl HostExtension for clap_host_preset_load {
+    fn is_complete(&self) -> bool {
+        self.loaded.is_some() && self.on_error.is_some()
+    }
+}
+
+/// `changed`.
+impl HostExtension for clap_host_note_name {
+    fn is_complete(&self) -> bool {
+        self.changed.is_some()
+    }
+}
+
+unsafe fn query_host_extension<T: HostExtension>(
     host_callback: &ClapPtr<clap_host>,
     name: &CStr,
 ) -> Option<ClapPtr<T>> {
     let extension_ptr = unsafe {
         clap_call! { host_callback=>get_extension(&**host_callback, name.as_ptr()) }
     };
-    if !extension_ptr.is_null() {
-        unsafe { Some(ClapPtr::new(extension_ptr as *const T)) }
-    } else {
-        None
+    if extension_ptr.is_null() {
+        return None;
     }
+    // DELTON FORK DELTA: hqk-1: an extension with a NULL function pointer this wrapper calls is
+    // treated as not offered, instead of panicking in `clap_call!` later.
+    if !unsafe { &*(extension_ptr as *const T) }.is_complete() {
+        crate::nice_warn!(
+            "The host's '{}' extension has a NULL function pointer; treating it as not offered",
+            name.to_string_lossy()
+        );
+        return None;
+    }
+    unsafe { Some(ClapPtr::new(extension_ptr as *const T)) }
 }
 
 /// A path as the C string the host's `clap_host_preset_load` takes. A path with a NUL in it (not
@@ -4260,4 +4350,93 @@ fn cstring_from_path(path: &Path) -> CString {
     let text = path.to_string_lossy();
     let end = text.find('\0').unwrap_or(text.len());
     CString::new(&text.as_bytes()[..end]).unwrap_or_default()
+}
+
+// DELTON FORK DELTA: hqk-1
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn stub_host(_host: *const clap_host) {}
+    unsafe extern "C" fn stub_host_bool(_host: *const clap_host) -> bool {
+        true
+    }
+    unsafe extern "C" fn stub_rescan(_host: *const clap_host, _flags: u32) {}
+    unsafe extern "C" fn stub_resize(_host: *const clap_host, _width: u32, _height: u32) -> bool {
+        true
+    }
+    unsafe extern "C" fn stub_closed(_host: *const clap_host, _was_destroyed: bool) {}
+
+    #[test]
+    fn a_host_extension_with_a_null_function_pointer_is_incomplete() {
+        // clap_host_params: rescan and request_flush
+        let params = || clap_host_params {
+            rescan: Some(stub_rescan),
+            clear: None,
+            request_flush: Some(stub_host),
+        };
+        assert!(params().is_complete());
+        assert!(
+            !clap_host_params {
+                rescan: None,
+                ..params()
+            }
+            .is_complete()
+        );
+        assert!(
+            !clap_host_params {
+                request_flush: None,
+                ..params()
+            }
+            .is_complete()
+        );
+
+        // clap_host_thread_check: is_main_thread and is_audio_thread
+        let thread_check = || clap_host_thread_check {
+            is_main_thread: Some(stub_host_bool),
+            is_audio_thread: Some(stub_host_bool),
+        };
+        assert!(thread_check().is_complete());
+        assert!(
+            !clap_host_thread_check {
+                is_main_thread: None,
+                ..thread_check()
+            }
+            .is_complete()
+        );
+        assert!(
+            !clap_host_thread_check {
+                is_audio_thread: None,
+                ..thread_check()
+            }
+            .is_complete()
+        );
+
+        // clap_host_gui: request_resize and closed
+        #[cfg(feature = "editor")]
+        {
+            let gui = || clap_host_gui {
+                resize_hints_changed: None,
+                request_resize: Some(stub_resize),
+                request_show: None,
+                request_hide: None,
+                closed: Some(stub_closed),
+            };
+            assert!(gui().is_complete());
+            assert!(
+                !clap_host_gui {
+                    request_resize: None,
+                    ..gui()
+                }
+                .is_complete()
+            );
+            assert!(
+                !clap_host_gui {
+                    closed: None,
+                    ..gui()
+                }
+                .is_complete()
+            );
+        }
+    }
 }

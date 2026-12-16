@@ -17,6 +17,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What a plugin tells the host about its presets, with no plugin instance: the files' folders and
@@ -256,7 +257,32 @@ unsafe extern "C" fn factory_create(
     let provider = Box::into_raw(provider);
     // `provider_data` points back at the whole provider, so the vtable functions find the entry.
     unsafe { (*provider).raw.provider_data = provider.cast() };
+    // DELTON FORK DELTA: hqk-1
+    live_providers().push(provider as usize);
     provider.cast()
+}
+
+/// The addresses of the providers this process created and the host has not destroyed yet. A host
+/// that destroys one twice must not free it twice. Main-thread calls, not real-time.
+// DELTON FORK DELTA: hqk-1
+static LIVE_PROVIDERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn live_providers() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    LIVE_PROVIDERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Takes `address` out of the live set: whether it was in it.
+fn forget_live_provider(address: usize) -> bool {
+    let mut live = live_providers();
+    match live.iter().position(|live| *live == address) {
+        Some(index) => {
+            live.swap_remove(index);
+            true
+        }
+        None => false,
+    }
 }
 
 /// One provider instance the host created. `#[repr(C)]` with the raw provider first.
@@ -326,9 +352,12 @@ unsafe extern "C" fn provider_init(provider: *const clap_preset_discovery_provid
 }
 
 unsafe extern "C" fn provider_destroy(provider: *const clap_preset_discovery_provider) {
-    if let Some(provider) = provider_of(provider) {
-        drop(unsafe { Box::from_raw(provider as *const Provider as *mut Provider) });
+    // DELTON FORK DELTA: hqk-1: only a provider that is still live is freed; the address is
+    // compared, never read through, so a second destroy is a no-op.
+    if !forget_live_provider(provider as usize) {
+        return;
     }
+    drop(unsafe { Box::from_raw(provider as *mut Provider) });
 }
 
 /// Tell the receiver a file is not a preset of this plugin.

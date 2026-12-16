@@ -188,10 +188,10 @@ impl BufferManager {
             self.main_buffer.set_slices(num_samples, |output_slices| {
                 match self.main_output_channel_pointers {
                     Some(output_channel_pointers) => {
-                        crate::nice_debug_assert_eq!(
-                            output_slices.len(),
-                            output_channel_pointers.num_channels
-                        );
+                        // DELTON FORK DELTA: hqk-1: the layout-versus-host channel count assertion
+                        // that stood here is gone. A host passing fewer (or more) channels than the
+                        // layout is handled by the capped loop and the dangling-slice cleanup below,
+                        // and the assertion panicked under `cfg(test)` before that handling ran.
                         for (channel_idx, output_slice) in output_slices
                             .iter_mut()
                             .enumerate()
@@ -233,14 +233,16 @@ impl BufferManager {
         ) {
             unsafe {
                 self.main_buffer.set_slices(num_samples, |output_slices| {
-                    for (channel_idx, output_slice) in output_slices
-                        .iter_mut()
-                        .enumerate()
-                        .take(input_channel_pointers.num_channels)
-                    {
+                    // DELTON FORK DELTA: hqk-1 (DEFECTS 491): bounded by both host channel counts,
+                    // so a host passing more input than output channels never reads past the end
+                    // of the output pointer array.
+                    for (channel_idx, output_slice) in output_slices.iter_mut().enumerate().take(
+                        input_channel_pointers
+                            .num_channels
+                            .min(output_channel_pointers.num_channels),
+                    ) {
                         let input_channel_pointer =
                             *input_channel_pointers.ptrs.as_ptr().add(channel_idx);
-                        debug_assert!(channel_idx < output_channel_pointers.num_channels);
                         let output_channel_pointer =
                             *output_channel_pointers.ptrs.as_ptr().add(channel_idx);
 
@@ -530,5 +532,51 @@ mod miri {
                 assert!(*sample == 0.0);
             }
         }
+    }
+
+    #[test]
+    fn wider_main_input_than_output_copies_only_the_shared_channels() {
+        const SAMPLES: usize = 8;
+        const LAYOUT: AudioIOLayout = AudioIOLayout {
+            main_input_channels: Some(new_nonzero_u32(2)),
+            main_output_channels: Some(new_nonzero_u32(2)),
+            aux_input_ports: &[],
+            aux_output_ports: &[],
+            names: PortNames::const_default(),
+        };
+
+        // Out of place, and the host passes two input channels but only one output channel
+        let mut input_storage: Vec<Vec<f32>> = vec![
+            (1..=SAMPLES).map(|i| i as f32).collect(),
+            (1..=SAMPLES).map(|i| -(i as f32)).collect(),
+        ];
+        let mut output_storage = [vec![0.0f32; SAMPLES]];
+        let mut input_pointers: Vec<*mut f32> = input_storage
+            .iter_mut()
+            .map(|channel| channel.as_mut_ptr())
+            .collect();
+        let mut output_pointers: Vec<*mut f32> = output_storage
+            .iter_mut()
+            .map(|channel| channel.as_mut_ptr())
+            .collect();
+
+        let mut buffer_manager = BufferManager::for_audio_io_layout(SAMPLES, LAYOUT);
+        let buffers = unsafe {
+            buffer_manager.create_buffers(0, SAMPLES, |buffer_sources| {
+                *buffer_sources.main_input_channel_pointers = Some(ChannelPointers {
+                    ptrs: NonNull::new(input_pointers.as_mut_ptr()).unwrap(),
+                    num_channels: input_pointers.len(),
+                });
+                *buffer_sources.main_output_channel_pointers = Some(ChannelPointers {
+                    ptrs: NonNull::new(output_pointers.as_mut_ptr()).unwrap(),
+                    num_channels: output_pointers.len(),
+                });
+            })
+        };
+
+        let main = buffers.main_buffer.as_slice_immutable();
+        assert_eq!(main[0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(main[1].len(), 0);
+        assert_eq!(output_storage[0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     }
 }

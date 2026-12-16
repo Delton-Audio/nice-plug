@@ -107,3 +107,23 @@ mod module_deinit_tests {
         assert!(COUNTER_OTHER.load(Ordering::SeqCst) > before);
     }
 }
+
+// DELTON FORK DELTA: hqk-1
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn no_wrapper_borrows_the_buffer_manager_with_a_panicking_borrow() {
+        // A source guard: the race (a host activating on another thread while `process` runs)
+        // cannot be made deterministic from a test.
+        for (file, source) in [
+            ("vst3/wrapper.rs", include_str!("wrapper/vst3/wrapper.rs")),
+            ("clap/wrapper.rs", include_str!("wrapper/clap/wrapper.rs")),
+            ("auv2/wrapper.rs", include_str!("wrapper/auv2/wrapper.rs")),
+        ] {
+            assert!(
+                !source.contains("buffer_manager.borrow_mut()"),
+                "{file} takes the buffer manager with a panicking `borrow_mut()`; use `try_borrow_mut()`"
+            );
+        }
+    }
+}
