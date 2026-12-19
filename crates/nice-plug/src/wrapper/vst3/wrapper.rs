@@ -48,6 +48,7 @@ use super::util::{VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START, u
 // DELTON FORK DELTA: fpass-host
 use super::util::host_name_from_context;
 use super::util::{VST3_MIDI_CHANNELS, VST3_MIDI_PARAMS_END};
+// DELTON FORK DELTA: fpass-host
 use nice_plug_core::host_info::HostInfo;
 // DELTON FORK DELTA: hpre-3
 use super::inner::MidiPresetChange;
