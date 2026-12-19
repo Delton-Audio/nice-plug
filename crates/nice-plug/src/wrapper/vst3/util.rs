@@ -1,7 +1,13 @@
 use std::cmp;
+// DELTON FORK DELTA: fpass-host
+use nice_plug_core::host_info::HostInfo;
 #[cfg(feature = "editor")]
 use vst3::Steinberg::FIDString;
 use vst3::Steinberg::Vst::TChar;
+// DELTON FORK DELTA: fpass-host
+use vst3::ComRef;
+use vst3::Steinberg::Vst::{IHostApplication, IHostApplicationTrait, String128};
+use vst3::Steinberg::{FUnknown, kResultOk};
 use widestring::U16CString;
 
 /// When `Plugin::MIDI_INPUT` is set to `MidiConfig::MidiCCs` or higher then we'll register 130*16
@@ -150,6 +156,201 @@ pub unsafe fn fid_matches(type_: FIDString, expected: FIDString) -> bool {
     use std::ffi::CStr;
 
     unsafe { !type_.is_null() && CStr::from_ptr(type_) == CStr::from_ptr(expected) }
+}
+
+/// The host's name from the context it passed to `IPluginBase::initialize`: the context is asked
+/// for `IHostApplication` and its `getName` is decoded (up to the first NUL, trimmed). `None` for a
+/// null context, one without the interface, a failing `getName`, or an empty name. The reference
+/// the interface query takes is released before this returns.
+///
+/// # Safety
+///
+/// A non-null `context` must point to a live COM object for the call.
+// DELTON FORK DELTA: fpass-host
+pub unsafe fn host_name_from_context(context: *mut FUnknown) -> Option<String> {
+    let context = unsafe { ComRef::from_raw(context) }?;
+    let host_application = context.cast::<IHostApplication>()?;
+    let mut name: String128 = [0; 128];
+    if unsafe { host_application.getName(&mut name) } != kResultOk {
+        return None;
+    }
+    HostInfo::text_from_utf16(&name)
+}
+
+// DELTON FORK DELTA: fpass-host
+#[cfg(test)]
+mod host_name_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vst3::Class;
+    use vst3::ComWrapper;
+    use vst3::Steinberg::Vst::IHostApplicationTrait;
+    use vst3::Steinberg::{
+        IPluginBase, IPluginBaseTrait, TUID, kNoInterface, kResultFalse, tresult,
+    };
+
+    /// A host context that offers `IHostApplication` and says `name`.
+    struct FakeHost {
+        name: Vec<u16>,
+        get_name_result: tresult,
+        asked: AtomicBool,
+    }
+
+    impl FakeHost {
+        fn new(name: &[u16]) -> ComWrapper<Self> {
+            ComWrapper::new(Self {
+                name: name.to_vec(),
+                get_name_result: kResultOk,
+                asked: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Class for FakeHost {
+        type Interfaces = (IHostApplication,);
+    }
+
+    impl IHostApplicationTrait for FakeHost {
+        unsafe fn getName(&self, name: *mut String128) -> tresult {
+            self.asked.store(true, Ordering::Relaxed);
+            let name = unsafe { &mut *name };
+            for (slot, unit) in name.iter_mut().zip(&self.name) {
+                *slot = *unit;
+            }
+            self.get_name_result
+        }
+
+        unsafe fn createInstance(
+            &self,
+            _cid: *mut TUID,
+            _iid: *mut TUID,
+            _obj: *mut *mut std::ffi::c_void,
+        ) -> tresult {
+            kNoInterface
+        }
+    }
+
+    /// A host context that does not offer `IHostApplication`.
+    struct BareHost;
+
+    impl Class for BareHost {
+        type Interfaces = (IPluginBase,);
+    }
+
+    impl IPluginBaseTrait for BareHost {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn name_of(host: &ComWrapper<FakeHost>) -> Option<String> {
+        let ptr = host.to_com_ptr::<IHostApplication>().unwrap();
+        unsafe { host_name_from_context(ptr.as_ptr().cast()) }
+    }
+
+    #[test]
+    fn a_host_application_name_is_read() {
+        let host = FakeHost::new(&utf16("Cubase"));
+        assert_eq!(name_of(&host).as_deref(), Some("Cubase"));
+        assert!(host.asked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_name_without_a_nul_uses_all_128_units() {
+        let host = FakeHost::new(&[u16::from(b'z'); 128]);
+        assert_eq!(name_of(&host).map(|n| n.len()), Some(128));
+    }
+
+    #[test]
+    fn an_empty_name_is_none() {
+        assert_eq!(name_of(&FakeHost::new(&[])), None);
+        assert_eq!(name_of(&FakeHost::new(&utf16("   "))), None);
+    }
+
+    #[test]
+    fn a_failing_get_name_is_none() {
+        let host = ComWrapper::new(FakeHost {
+            name: utf16("Ignored"),
+            get_name_result: kResultFalse,
+            asked: AtomicBool::new(false),
+        });
+        assert_eq!(name_of(&host), None);
+        assert!(host.asked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_null_context_is_none() {
+        assert_eq!(
+            unsafe { host_name_from_context(std::ptr::null_mut()) },
+            None
+        );
+    }
+
+    #[test]
+    fn a_context_without_host_application_is_none() {
+        let bare = ComWrapper::new(BareHost);
+        let ptr = bare.to_com_ptr::<IPluginBase>().unwrap();
+        assert_eq!(unsafe { host_name_from_context(ptr.as_ptr().cast()) }, None);
+    }
+
+    #[test]
+    fn the_query_releases_the_reference_it_takes() {
+        // Dropping the extra reference the cast took must leave the object alive and droppable:
+        // a leaked reference would keep `FakeHost` from dropping.
+        struct Probe(std::sync::Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        struct Counted {
+            _probe: Probe,
+        }
+        impl Class for Counted {
+            type Interfaces = (IHostApplication,);
+        }
+        impl IHostApplicationTrait for Counted {
+            unsafe fn getName(&self, name: *mut String128) -> tresult {
+                let name = unsafe { &mut *name };
+                name[0] = u16::from(b'k');
+                kResultOk
+            }
+            unsafe fn createInstance(
+                &self,
+                _cid: *mut TUID,
+                _iid: *mut TUID,
+                _obj: *mut *mut std::ffi::c_void,
+            ) -> tresult {
+                kNoInterface
+            }
+        }
+
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let host = ComWrapper::new(Counted {
+            _probe: Probe(dropped.clone()),
+        });
+        let ptr = host.to_com_ptr::<IHostApplication>().unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                unsafe { host_name_from_context(ptr.as_ptr().cast()) }.as_deref(),
+                Some("k")
+            );
+        }
+        drop(ptr);
+        assert!(
+            !dropped.load(Ordering::Relaxed),
+            "the wrapper still owns it"
+        );
+        drop(host);
+        assert!(dropped.load(Ordering::Relaxed), "a reference was leaked");
+    }
 }
 
 #[cfg(test)]

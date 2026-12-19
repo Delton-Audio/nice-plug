@@ -15,6 +15,7 @@ use crate::{
     audio_setup::{AudioIOLayout, AuxiliaryBuffers, BufferConfig},
     buffer::Buffer,
     context::{activate::ActivateContext, process::ProcessContext},
+    host_info::HostInfo,
     host_notices::HostNotices,
     host_presets::HostPresets,
     midi::{MidiConfig, sysex::SysExMessage},
@@ -230,6 +231,24 @@ pub trait Plugin: Default + Send + 'static {
     /// The handle is cheap to clone and may be used from any thread. Defaults to dropping it.
     // DELTON FORK DELTA: hpre-1
     fn attach_host_notices(&mut self, notices: HostNotices) {}
+
+    /// Tells the plugin which program hosts it: its name, and the vendor and version where the
+    /// format reports them (see [`HostInfo`]). Called at most once per instance (VST3: once per
+    /// `initialize`), on the main thread, as soon as the wrapper knows the host, and before the
+    /// first [`activate()`][Self::activate()] or any editor window is opened:
+    ///
+    /// - **CLAP** calls it right after [`attach_host_notices()`][Self::attach_host_notices()], so
+    ///   before [`editor()`][Self::editor()] too. The host's name, vendor and version come from
+    ///   `clap_host`.
+    /// - **VST3** calls it from `IPluginBase::initialize`, when the host hands over its context and
+    ///   that context offers `IHostApplication`. The plugin instance already exists by then, so
+    ///   [`editor()`][Self::editor()] has run; the editor window is opened later. The call is
+    ///   repeated if a host initializes the same instance again. Only the name is known.
+    /// - **AU** and the **standalone** wrapper never call it.
+    ///
+    /// A host that says nothing useful gets no call at all. Defaults to ignoring it.
+    // DELTON FORK DELTA: fpass-host
+    fn attach_host_info(&mut self, info: HostInfo) {}
 
     /// The plugin's presets as the host's own preset UI uses them, if it has any. Asked once by each
     /// wrapper that uses it, right after [`attach_host_notices()`][Self::attach_host_notices()], and

@@ -77,6 +77,8 @@ use nice_plug_core::context::gui::GuiContext;
 use nice_plug_core::context::process::{ParamAutomationPoint, Transport};
 #[cfg(feature = "editor")]
 use nice_plug_core::editor::{Editor, OffscreenEditor, SpawnedEditor};
+// DELTON FORK DELTA: fpass-host
+use nice_plug_core::host_info::HostInfo;
 // DELTON FORK DELTA: hpre-1
 use nice_plug_core::host_notices::{HostNoticeSink, HostNotices};
 // DELTON FORK DELTA: hpre-2
@@ -1045,6 +1047,18 @@ impl<P: ClapPlugin> Wrapper<P> {
             .attach_host_notices(HostNotices::new(Arc::new(ClapHostNotices {
                 wrapper: GatedWeak::new(Arc::downgrade(&wrapper), wrapper.lifetime_gate.clone()),
             })));
+
+        // Tell the plugin which host it is in, before its editor exists. A host that gives no
+        // name, vendor or version gets no call.
+        // DELTON FORK DELTA: fpass-host
+        let host_info = unsafe { host_info_from_clap(&wrapper.host_callback) };
+        if !host_info.is_empty() {
+            wrapper
+                .plugin
+                .try_lock()
+                .unwrap()
+                .attach_host_info(host_info);
+        }
 
         // Ask for the presets once and keep them, so a host load never locks the plugin.
         // DELTON FORK DELTA: hpre-2
@@ -4590,6 +4604,24 @@ unsafe fn query_host_extension<T: HostExtension>(
     unsafe { Some(ClapPtr::new(extension_ptr as *const T)) }
 }
 
+/// The host's name, vendor and version from its `clap_host`. A null string, an empty one and one
+/// with only whitespace are `None`; invalid UTF-8 is read lossily.
+///
+/// # Safety
+///
+/// Every string pointer in `host` must be null or point to a NUL-terminated string that is valid
+/// for the call (CLAP: they live as long as the host).
+// DELTON FORK DELTA: fpass-host
+unsafe fn host_info_from_clap(host: &clap_host) -> HostInfo {
+    unsafe {
+        HostInfo {
+            name: HostInfo::text_from_c_ptr(host.name),
+            vendor: HostInfo::text_from_c_ptr(host.vendor),
+            version: HostInfo::text_from_c_ptr(host.version),
+        }
+    }
+}
+
 /// A path as the C string the host's `clap_host_preset_load` takes. A path with a NUL in it (not
 /// possible on a real file system) is cut there.
 // DELTON FORK DELTA: hpre-2
@@ -4613,6 +4645,60 @@ mod tests {
         true
     }
     unsafe extern "C" fn stub_closed(_host: *const clap_host, _was_destroyed: bool) {}
+
+    /// A `clap_host` carrying only the three strings the host info reads.
+    // DELTON FORK DELTA: fpass-host
+    fn host_with(
+        name: *const std::ffi::c_char,
+        vendor: *const std::ffi::c_char,
+        version: *const std::ffi::c_char,
+    ) -> clap_host {
+        clap_host {
+            clap_version: clap_sys::version::CLAP_VERSION,
+            host_data: std::ptr::null_mut(),
+            name,
+            vendor,
+            url: std::ptr::null(),
+            version,
+            get_extension: None,
+            request_restart: None,
+            request_process: None,
+            request_callback: None,
+        }
+    }
+
+    // DELTON FORK DELTA: fpass-host
+    #[test]
+    fn a_clap_host_gives_its_name_vendor_and_version() {
+        let host = host_with(
+            c"Bitwig Studio".as_ptr(),
+            c"  Bitwig GmbH ".as_ptr(),
+            c"5.3.1".as_ptr(),
+        );
+        let info = unsafe { host_info_from_clap(&host) };
+        assert_eq!(info.name.as_deref(), Some("Bitwig Studio"));
+        assert_eq!(info.vendor.as_deref(), Some("Bitwig GmbH"));
+        assert_eq!(info.version.as_deref(), Some("5.3.1"));
+        assert!(!info.is_empty());
+    }
+
+    // DELTON FORK DELTA: fpass-host
+    #[test]
+    fn a_clap_host_with_null_empty_or_blank_strings_gives_none() {
+        let host = host_with(std::ptr::null(), c"".as_ptr(), c"   ".as_ptr());
+        let info = unsafe { host_info_from_clap(&host) };
+        assert_eq!(info, HostInfo::default());
+        assert!(info.is_empty());
+    }
+
+    // DELTON FORK DELTA: fpass-host
+    #[test]
+    fn a_clap_host_with_invalid_utf8_is_read_lossily() {
+        let host = host_with(c"Host \xFF".as_ptr(), std::ptr::null(), std::ptr::null());
+        let info = unsafe { host_info_from_clap(&host) };
+        assert_eq!(info.name.as_deref(), Some("Host \u{FFFD}"));
+        assert_eq!(info.vendor, None);
+    }
 
     #[test]
     fn a_host_extension_with_a_null_function_pointer_is_incomplete() {

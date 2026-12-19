@@ -45,7 +45,10 @@ use super::inner::{ProcessEvent, WrapperInner};
 use super::note_expressions;
 use super::setup::{buffer_config_for_setup, layout_matches};
 use super::util::{VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START, u16strlcpy};
+// DELTON FORK DELTA: fpass-host
+use super::util::host_name_from_context;
 use super::util::{VST3_MIDI_CHANNELS, VST3_MIDI_PARAMS_END};
+use nice_plug_core::host_info::HostInfo;
 // DELTON FORK DELTA: hpre-3
 use super::inner::MidiPresetChange;
 use super::util::{
@@ -146,11 +149,26 @@ impl<P: Vst3Plugin> Drop for Wrapper<P> {
 }
 
 impl<P: Vst3Plugin> IPluginBaseTrait for Wrapper<P> {
-    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+    unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
         // DELTON FORK DELTA: hqk-2
         self.inner
             .guard("IPluginBase::initialize", kResultFalse, || {
-                // We currently don't need or allow any initialization logic
+                // The host's context is how the plugin learns the host's name. A host that gives no
+                // context, or one without `IHostApplication`, gets no call. A host that initializes
+                // the same instance twice gets two calls.
+                // DELTON FORK DELTA: fpass-host
+                // Nothing holds the plugin lock this early: the host has not activated it.
+                if let Some(name) = unsafe { host_name_from_context(context) }
+                    && let Some(mut plugin) = self.inner.plugin.try_lock()
+                {
+                    plugin.attach_host_info(HostInfo {
+                        name: Some(name),
+                        vendor: None,
+                        version: None,
+                    });
+                }
+
+                // We don't need or allow any other initialization logic
                 kResultOk
             })
     }

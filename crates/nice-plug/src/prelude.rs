@@ -35,6 +35,8 @@ pub use crate::context::remote_controls::{
 pub use crate::editor::{
     Editor, Modifiers, OffscreenEditor, ParentWindowHandle, ResizeHint, VirtualKeyCode,
 };
+// DELTON FORK DELTA: fpass-host
+pub use crate::host_info::HostInfo;
 // DELTON FORK DELTA: hpre-1
 pub use crate::host_notices::{HostNoticeSink, HostNotices};
 // DELTON FORK DELTA: hpre-2
