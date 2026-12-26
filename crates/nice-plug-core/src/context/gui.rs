@@ -228,7 +228,13 @@ impl<P: Plugin> AsyncExecutor<P> {
         (self.execute_background)(task);
     }
 
-    /// Execute a task on a background thread using `[Plugin::task_executor]`.
+    /// Execute a task on the main thread using `[Plugin::task_executor]`.
+    ///
+    // DELTON FORK DELTA: dfix-fork-2
+    /// Do not call from `process`: called on the main thread it runs the task inside this call,
+    /// also when that thread is running `process` (an offline render).
+    /// [`ProcessContext::execute_gui()`][crate::context::process::ProcessContext::execute_gui()]
+    /// is for that.
     ///
     /// # Note
     ///
