@@ -1434,6 +1434,10 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                     crate::nice_debug_assert!(data.numSamples >= 0);
 
                     let total_buffer_len = data.numSamples as usize;
+                    // DELTON FORK DELTA: dfix-fork-2: a host may send a block longer than the maximum
+                    // it set up. The plugin gets it in pieces no longer than that maximum.
+                    let max_block_len = (buffer_config.max_buffer_size as usize).max(1);
+                    let is_cut_block = total_buffer_len > max_block_len;
 
                     let current_audio_io_layout = self.inner.current_audio_io_layout.load();
                     let has_main_input = current_audio_io_layout.main_input_channels.is_some();
@@ -1632,7 +1636,9 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                                     },
                                                 );
                                             }
-                                            if P::SAMPLE_ACCURATE_AUTOMATION {
+                                            // DELTON FORK DELTA: dfix-fork-2: also for a cut
+                                            // block, where each change belongs to one piece
+                                            if P::SAMPLE_ACCURATE_AUTOMATION || is_cut_block {
                                                 push_process_event(
                                                     &mut process_events,
                                                     ProcessEvent::ParameterChange {
@@ -1795,6 +1801,10 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                     let mut block_end;
                     let mut event_start_idx = 0;
                     let result = loop {
+                        // DELTON FORK DELTA: dfix-fork-2: no piece is longer than the maximum
+                        let cap = block_start
+                            .saturating_add(max_block_len)
+                            .min(total_buffer_len);
                         // In sample-accurate automation mode we'll handle all parameter changes from the
                         // sorted process event array until we run into for the current sample, and then
                         // process the block between the current sample and the sample containing the next
@@ -1806,8 +1816,20 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                             let mut input_note_events = self.inner.input_note_events.borrow_mut();
                             input_note_events.clear();
 
-                            block_end = total_buffer_len;
+                            block_end = cap;
+                            // DELTON FORK DELTA: dfix-fork-2: where the next piece starts reading,
+                            // past the end unless this piece stops before an event
+                            let mut next_event_idx = process_events.len();
                             for event_idx in event_start_idx..process_events.len() {
+                                // DELTON FORK DELTA: dfix-fork-2: an event at or after the cut waits
+                                // for its piece
+                                if cap < total_buffer_len
+                                    && process_events[event_idx].timing() as usize >= cap
+                                {
+                                    next_event_idx = event_idx;
+                                    break;
+                                }
+
                                 match &process_events[event_idx] {
                                     ProcessEvent::ParameterChange {
                                         timing,
@@ -1817,8 +1839,13 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                         // If this parameter change happens after the start of this block, then
                                         // we'll split the block here and handle this parameter change after
                                         // we've processed this block
-                                        if *timing != block_start as u32 {
-                                            event_start_idx = event_idx;
+                                        // DELTON FORK DELTA: dfix-fork-2: without sample accurate
+                                        // automation the changes are here only for a cut block, and
+                                        // they apply at the start of the piece they fall in
+                                        if P::SAMPLE_ACCURATE_AUTOMATION
+                                            && *timing != block_start as u32
+                                        {
+                                            next_event_idx = event_idx;
                                             block_end = *timing as usize;
                                             break;
                                         }
@@ -1849,10 +1876,15 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                     }
                                 }
                             }
+                            event_start_idx = next_event_idx;
                         }
 
                         // DELTON FORK DELTA
-                        if P::RAW_PARAM_AUTOMATION && P::SAMPLE_ACCURATE_AUTOMATION && !is_param_flush {
+                        // DELTON FORK DELTA: dfix-fork-2: a cut block needs the points of each piece
+                        if P::RAW_PARAM_AUTOMATION
+                            && (P::SAMPLE_ACCURATE_AUTOMATION || is_cut_block)
+                            && !is_param_flush
+                        {
                             self.inner
                                 .raw_automation_window
                                 .borrow_mut()
@@ -2031,13 +2063,12 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                 }
 
                                 // We need to compensate for the block splitting here
+                                // DELTON FORK DELTA: dfix-fork-2: for every piece after the first
                                 transport.pos_samples =
                                     Some(context.projectTimeSamples + block_start as i64);
                                 #[allow(clippy::unnecessary_cast)]
                                 if context.state & kProjectTimeMusicValid as u32 != 0 {
-                                    if P::SAMPLE_ACCURATE_AUTOMATION
-                                        && block_start > 0
-                                        && (context.state & kTempoValid as u32 != 0)
+                                    if block_start > 0 && (context.state & kTempoValid as u32 != 0)
                                     {
                                         transport.pos_beats = Some(
                                             context.projectTimeMusic
@@ -2051,7 +2082,7 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
 
                                 #[allow(clippy::unnecessary_cast)]
                                 if context.state & kBarPositionValid as u32 != 0 {
-                                    if P::SAMPLE_ACCURATE_AUTOMATION && block_start > 0 {
+                                    if block_start > 0 {
                                         // The transport object knows how to recompute this from the other information
                                         transport.bar_start_pos_beats =
                                             match transport.bar_start_pos_beats() {

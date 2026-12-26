@@ -21,6 +21,10 @@ pub struct Buffers<'a, 'buffer: 'a> {
 /// A helper for safely creating and initializing [`Buffer`]s based on the host's input and output
 /// buffers.
 pub struct BufferManager {
+    // DELTON FORK DELTA: dfix-fork-2
+    /// The longest block the storage below holds.
+    max_buffer_size: usize,
+
     // These are the storage backing the fields in `BufferSource`. The wrapper needs to set these
     // values to match the channel pointers provided by the host. If audio buffers are not provided
     // for a bus, then they should be set to `None`. This helper will then copy data to the buffers
@@ -139,6 +143,9 @@ impl BufferManager {
         }
 
         Self {
+            // DELTON FORK DELTA: dfix-fork-2
+            max_buffer_size,
+
             main_input_channel_pointers: None,
             main_output_channel_pointers: None,
             aux_input_channel_pointers: vec![None; audio_io_layout.aux_input_ports.len()],
@@ -180,8 +187,12 @@ impl BufferManager {
     /// Where the host delivers at least one main output channel, every other output channel it did
     /// not deliver (main or auxiliary) gets storage of its own, which starts the block like a
     /// delivered one: a main channel with its input copied in, anything else with silence. Where it
-    /// delivers no main output channel, or for a block longer than the maximum, the missing outputs
-    /// are empty slices, and the caller skips processing.
+    /// delivers no main output channel, the missing outputs are empty slices, and the caller skips
+    /// processing.
+    ///
+    // DELTON FORK DELTA: dfix-fork-2
+    /// `num_samples` is at most the `max_buffer_size` this was made with: the wrappers cut a longer
+    /// block into pieces. For a longer one all buffers are empty.
     ///
     /// # Panics
     ///
@@ -208,6 +219,12 @@ impl BufferManager {
             aux_input_channel_pointers: &mut self.aux_input_channel_pointers,
             aux_output_channel_pointers: &mut self.aux_output_channel_pointers,
         });
+
+        // DELTON FORK DELTA: dfix-fork-2: cannot happen, as the wrappers cut the host's block. The
+        // storage never grows on the audio thread, and logging would allocate there too.
+        if num_samples > self.max_buffer_size {
+            return unsafe { self.empty_buffers() };
+        }
 
         // DELTON FORK DELTA: dfix-fork-1
         let has_main_output = self
@@ -373,24 +390,15 @@ impl BufferManager {
                                 )
                             });
 
-                        // DELTON FORK DELTA: never allocate on the audio thread. The storage was
-                        // sized at activation for `max_buffer_size`; `resize` within that capacity
-                        // does not allocate, and a block longer than it (a host breaking its
-                        // contract) used to grow the storage here. Such a block is served like the
-                        // main buffers are, straight from the host's memory (no copy, no
-                        // allocation); an oversized block with nothing to read gets an empty
-                        // slice, since there is no storage to zero.
-                        if num_samples <= channel_storage.capacity() {
-                            channel_storage.resize(num_samples, 0.0);
-                            match host_channel {
-                                Some(host_channel) => channel_storage.copy_from_slice(host_channel),
-                                None => channel_storage.fill(0.0),
-                            }
-                            // SAFETY: `channel_storage` is no longer used accessed directly after this
-                            *channel_slice = &mut *(channel_storage.as_mut_slice() as *mut [f32]);
-                        } else {
-                            *channel_slice = host_channel.unwrap_or(&mut []);
+                        // DELTON FORK DELTA: never allocate on the audio thread: `resize` stays
+                        // within the capacity reserved for `max_buffer_size`
+                        channel_storage.resize(num_samples, 0.0);
+                        match host_channel {
+                            Some(host_channel) => channel_storage.copy_from_slice(host_channel),
+                            None => channel_storage.fill(0.0),
                         }
+                        // SAFETY: `channel_storage` is no longer used accessed directly after this
+                        *channel_slice = &mut *(channel_storage.as_mut_slice() as *mut [f32]);
                     }
                 });
             }
@@ -447,6 +455,32 @@ impl BufferManager {
             }
         }
 
+        unsafe { self.buffers() }
+    }
+
+    // DELTON FORK DELTA: dfix-fork-2
+    /// Buffers of zero samples, without a dangling slice.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::buffers`].
+    unsafe fn empty_buffers<'a, 'buffer: 'a>(&'a mut self) -> Buffers<'a, 'buffer> {
+        for buffer in std::iter::once(&mut self.main_buffer)
+            .chain(self.aux_input_buffers.iter_mut())
+            .chain(self.aux_output_buffers.iter_mut())
+        {
+            unsafe { buffer.set_slices(0, |slices| slices.fill_with(|| &mut [])) };
+        }
+
+        unsafe { self.buffers() }
+    }
+
+    /// The buffers as they are set up.
+    ///
+    /// # Safety
+    ///
+    /// Every slice in them must point to memory that stays valid for `'a`.
+    unsafe fn buffers<'a, 'buffer: 'a>(&'a mut self) -> Buffers<'a, 'buffer> {
         // SAFETY: The 'static lifetimes on the objects are needed so we can store the buffers.
         //         Their actual lifetimes are `'a`, so we need to shrink them here. The contents are
         //         valid for as long as the returned object is borrowed.
@@ -462,7 +496,7 @@ impl BufferManager {
 
 // DELTON FORK DELTA: dfix-fork-1
 /// `num_samples` of `storage` for a channel the host did not deliver, holding `input` or silence.
-/// Empty for a block longer than the storage was sized for: it never grows on the audio thread.
+/// `num_samples` must be within the capacity the storage was made with.
 ///
 /// # Safety
 ///
@@ -472,9 +506,6 @@ unsafe fn scratch_channel<'a>(
     num_samples: usize,
     input: Option<&[f32]>,
 ) -> &'a mut [f32] {
-    if num_samples > storage.capacity() {
-        return &mut [];
-    }
     storage.resize(num_samples, 0.0);
     match input {
         Some(input) => storage.copy_from_slice(input),

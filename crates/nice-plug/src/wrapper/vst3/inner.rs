@@ -844,7 +844,13 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             inner: self,
             input_events_guard: self.input_note_events.borrow_mut(),
             // DELTON FORK DELTA
-            raw_automation_guard: if P::SAMPLE_ACCURATE_AUTOMATION {
+            // DELTON FORK DELTA: dfix-fork-2: the window also for a block cut at the maximum
+            raw_automation_guard: if P::SAMPLE_ACCURATE_AUTOMATION
+                || self
+                    .current_buffer_config
+                    .load()
+                    .is_some_and(|config| total_buffer_len > config.max_buffer_size as usize)
+            {
                 self.raw_automation_window.borrow()
             } else {
                 self.raw_automation.borrow()

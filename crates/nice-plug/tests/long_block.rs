@@ -1,0 +1,865 @@
+// DELTON FORK DELTA: dfix-fork-2
+//! A block longer than the `max_buffer_size` of the activation reaches the plugin in pieces no
+//! longer than that, with everything (events, transport, buffers) where it belongs in its piece.
+//! The test is the host, for CLAP and for VST3.
+
+use std::cell::RefCell;
+use std::ffi::{c_char, c_void};
+use std::num::NonZeroU32;
+use std::ptr;
+use std::sync::Arc;
+
+use nice_plug::prelude::*;
+
+const MAX: usize = 64;
+/// Two and a half times the maximum.
+const LONG: usize = 160;
+const SAMPLE_RATE: f64 = 48_000.0;
+const DEFAULT_GAIN: f32 = 0.5;
+
+/// What one `process` call saw.
+#[derive(Debug, Clone, Default)]
+struct Call {
+    frames: usize,
+    notes: Vec<u32>,
+    gain: f32,
+    raw: Vec<u32>,
+    tempo: f64,
+    pos_beats: f64,
+    pos_seconds: f64,
+    pos_samples: i64,
+    aux_frames: usize,
+    aux_peak: f32,
+}
+
+thread_local! {
+    static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Params)]
+struct GainParams {
+    #[id = "gain"]
+    gain: FloatParam,
+}
+
+struct Probe<const ACCURATE: bool> {
+    params: Arc<GainParams>,
+}
+
+impl<const ACCURATE: bool> Default for Probe<ACCURATE> {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(GainParams {
+                gain: FloatParam::new(
+                    "Gain",
+                    DEFAULT_GAIN,
+                    FloatRange::Linear { min: 0.0, max: 1.0 },
+                ),
+            }),
+        }
+    }
+}
+
+impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
+    const NAME: &'static str = "Long Block Probe";
+    const VENDOR: &'static str = "Nice";
+    const URL: &'static str = "https://example.com";
+    const EMAIL: &'static str = "info@example.com";
+    const VERSION: &'static str = "1.0.0";
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: NonZeroU32::new(2),
+        main_output_channels: NonZeroU32::new(2),
+        aux_input_ports: &[NonZeroU32::new(1).unwrap()],
+        ..AudioIOLayout::const_default()
+    }];
+    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = ACCURATE;
+    const RAW_PARAM_AUTOMATION: bool = true;
+
+    type Editor = ();
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let mut call = Call {
+            frames: buffer.samples(),
+            gain: self.params.gain.value(),
+            ..Call::default()
+        };
+        while let Some(event) = context.next_event() {
+            call.notes.push(event.timing());
+        }
+        call.raw = context
+            .param_automation()
+            .iter()
+            .map(|p| p.timing)
+            .collect();
+        let transport = context.transport();
+        call.tempo = transport.tempo.unwrap_or(-1.0);
+        call.pos_beats = transport.pos_beats.unwrap_or(-1.0);
+        call.pos_seconds = transport.pos_seconds.unwrap_or(-1.0);
+        call.pos_samples = transport.pos_samples.unwrap_or(-1);
+
+        // The sidechain is added to every main channel: an unconnected one is silence
+        let sidechain = &aux.inputs[0].as_slice_immutable()[0];
+        call.aux_frames = sidechain.len();
+        call.aux_peak = sidechain.iter().fold(0.0, |peak, x| peak.max(x.abs()));
+        for channel in buffer.as_slice() {
+            for (sample, add) in channel.iter_mut().zip(sidechain.iter()) {
+                *sample += *add;
+            }
+        }
+        CALLS.with_borrow_mut(|calls| calls.push(call));
+        ProcessStatus::Normal
+    }
+}
+
+impl<const ACCURATE: bool> ClapPlugin for Probe<ACCURATE> {
+    const CLAP_ID: &'static str = "com.example.long-block-probe";
+    const CLAP_DESCRIPTION: Option<&'static str> = None;
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect];
+}
+
+impl<const ACCURATE: bool> Vst3Plugin for Probe<ACCURATE> {
+    const VST3_CLASS_ID: [u8; 16] = *b"LongBlockProbe!!";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx];
+}
+
+macro_rules! exports {
+    ($name:ident, $accurate:literal) => {
+        mod $name {
+            use super::*;
+            nice_plug::nice_export_clap!(@unexported Probe<$accurate>);
+            nice_plug::nice_export_vst3!(@unexported Probe<$accurate>);
+
+            pub fn clap_factory() -> *const c_void {
+                assert!(self::clap::init(c"probe".as_ptr()));
+                self::clap::get_factory(
+                    clap_sys::factory::plugin_factory::CLAP_PLUGIN_FACTORY_ID.as_ptr(),
+                )
+            }
+
+            #[cfg(target_os = "windows")]
+            pub fn vst3_factory() -> *mut c_void {
+                self::vst3_entry::GetPluginFactory().cast()
+            }
+        }
+    };
+}
+
+exports!(plain, false);
+exports!(accurate, true);
+
+/// Planar storage for one port, and the pointer array a host hands over.
+struct Port {
+    samples: Vec<Vec<f32>>,
+    pointers: Vec<*mut f32>,
+}
+
+impl Port {
+    fn new(channels: usize, frames: usize, fill: impl Fn(usize) -> f32) -> Self {
+        let mut samples: Vec<Vec<f32>> = (0..channels)
+            .map(|_| (0..frames).map(&fill).collect())
+            .collect();
+        let pointers = samples.iter_mut().map(|c| c.as_mut_ptr()).collect();
+        Self { samples, pointers }
+    }
+}
+
+fn ramp(i: usize) -> f32 {
+    (i + 1) as f32
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Note(u32),
+    Gain(u32, f64),
+    /// A transport event: time, beats, seconds, tempo.
+    Transport(u32, f64, f64, f64),
+}
+
+struct Block {
+    frames: usize,
+    events: Vec<Event>,
+    /// The channels of the main output the host delivers.
+    out_channels: usize,
+}
+
+impl Block {
+    fn of(events: Vec<Event>) -> Self {
+        Self {
+            frames: LONG,
+            events,
+            out_channels: 2,
+        }
+    }
+}
+
+/// Beats, seconds and tempo at sample 0 of the block the process transport describes.
+const BEATS: f64 = 8.0;
+const SECONDS: f64 = 4.0;
+const TEMPO: f64 = 120.0;
+const TEMPO_INC: f64 = 0.001;
+
+fn clap_transport(
+    time: u32,
+    beats: f64,
+    seconds: f64,
+    tempo: f64,
+    tempo_inc: f64,
+) -> clap_sys::events::clap_event_transport {
+    use clap_sys::events::*;
+    use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
+
+    clap_event_transport {
+        header: clap_event_header {
+            size: size_of::<clap_event_transport>() as u32,
+            time,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_TRANSPORT,
+            flags: 0,
+        },
+        flags: CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+            | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
+            | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+            | CLAP_TRANSPORT_IS_PLAYING,
+        song_pos_beats: (beats * CLAP_BEATTIME_FACTOR as f64).round() as i64,
+        song_pos_seconds: (seconds * CLAP_SECTIME_FACTOR as f64).round() as i64,
+        tempo,
+        tempo_inc,
+        loop_start_beats: 0,
+        loop_end_beats: 0,
+        loop_start_seconds: 0,
+        loop_end_seconds: 0,
+        bar_start: 0,
+        bar_number: 0,
+        tsig_num: 4,
+        tsig_denom: 4,
+    }
+}
+
+enum Stored {
+    Note(clap_sys::events::clap_event_note),
+    Value(clap_sys::events::clap_event_param_value),
+    Transport(clap_sys::events::clap_event_transport),
+}
+
+unsafe extern "C" fn events_size(list: *const clap_sys::events::clap_input_events) -> u32 {
+    unsafe { (*((*list).ctx as *const Vec<Stored>)).len() as u32 }
+}
+
+unsafe extern "C" fn events_get(
+    list: *const clap_sys::events::clap_input_events,
+    index: u32,
+) -> *const clap_sys::events::clap_event_header {
+    match unsafe { &(&*((*list).ctx as *const Vec<Stored>))[index as usize] } {
+        Stored::Note(e) => &e.header,
+        Stored::Value(e) => &e.header,
+        Stored::Transport(e) => &e.header,
+    }
+}
+
+unsafe extern "C" fn try_push(
+    _: *const clap_sys::events::clap_output_events,
+    _: *const clap_sys::events::clap_event_header,
+) -> bool {
+    true
+}
+
+/// Runs one block through a freshly activated CLAP instance. The sidechain port is not connected.
+/// Returns the calls and the main output.
+fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
+    use clap_sys::audio_buffer::clap_audio_buffer;
+    use clap_sys::events::*;
+    use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_param_info, clap_plugin_params};
+    use clap_sys::factory::plugin_factory::clap_plugin_factory;
+    use clap_sys::host::clap_host;
+    use clap_sys::process::clap_process;
+    use clap_sys::version::CLAP_VERSION;
+
+    unsafe extern "C" fn get_extension(_: *const clap_host, _: *const c_char) -> *const c_void {
+        ptr::null()
+    }
+    unsafe extern "C" fn request(_: *const clap_host) {}
+
+    let host = clap_host {
+        clap_version: CLAP_VERSION,
+        host_data: ptr::null_mut(),
+        name: c"test".as_ptr(),
+        vendor: c"test".as_ptr(),
+        url: c"test".as_ptr(),
+        version: c"1".as_ptr(),
+        get_extension: Some(get_extension),
+        request_restart: Some(request),
+        request_process: Some(request),
+        request_callback: Some(request),
+    };
+    let factory = if accurate {
+        self::accurate::clap_factory()
+    } else {
+        plain::clap_factory()
+    }
+    .cast::<clap_plugin_factory>();
+    let plugin = unsafe {
+        ((*factory).create_plugin.unwrap())(
+            factory,
+            &host,
+            c"com.example.long-block-probe".as_ptr(),
+        )
+    };
+    assert!(!plugin.is_null());
+    let p = unsafe { &*plugin };
+    let mut input = Port::new(2, block.frames, ramp);
+    let mut output = Port::new(block.out_channels, block.frames, |_| -1.0);
+    unsafe {
+        assert!(p.init.unwrap()(plugin));
+        let params =
+            p.get_extension.unwrap()(plugin, CLAP_EXT_PARAMS.as_ptr()).cast::<clap_plugin_params>();
+        let mut info: clap_param_info = std::mem::zeroed();
+        assert!((*params).get_info.unwrap()(plugin, 0, &mut info));
+
+        assert!(p.activate.unwrap()(plugin, SAMPLE_RATE, 1, MAX as u32));
+        assert!(p.start_processing.unwrap()(plugin));
+        CALLS.with_borrow_mut(Vec::clear);
+
+        let stored: Vec<Stored> = block
+            .events
+            .iter()
+            .map(|event| match *event {
+                Event::Note(time) => Stored::Note(clap_event_note {
+                    header: clap_event_header {
+                        size: size_of::<clap_event_note>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_ON,
+                        flags: 0,
+                    },
+                    note_id: -1,
+                    port_index: 0,
+                    channel: 0,
+                    key: 60,
+                    velocity: 1.0,
+                }),
+                Event::Gain(time, value) => Stored::Value(clap_event_param_value {
+                    header: clap_event_header {
+                        size: size_of::<clap_event_param_value>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_PARAM_VALUE,
+                        flags: 0,
+                    },
+                    param_id: info.id,
+                    cookie: ptr::null_mut(),
+                    note_id: -1,
+                    port_index: -1,
+                    channel: -1,
+                    key: -1,
+                    value,
+                }),
+                Event::Transport(time, beats, seconds, tempo) => {
+                    Stored::Transport(clap_transport(time, beats, seconds, tempo, 0.0))
+                }
+            })
+            .collect();
+        let in_events = clap_input_events {
+            ctx: (&stored as *const Vec<Stored>).cast_mut().cast(),
+            size: Some(events_size),
+            get: Some(events_get),
+        };
+        let out_events = clap_output_events {
+            ctx: ptr::null_mut(),
+            try_push: Some(try_push),
+        };
+        let transport = clap_transport(0, BEATS, SECONDS, TEMPO, TEMPO_INC);
+        let input_buffer = clap_audio_buffer {
+            data32: input.pointers.as_mut_ptr().cast(),
+            data64: ptr::null_mut(),
+            channel_count: 2,
+            latency: 0,
+            constant_mask: 0,
+        };
+        let mut output_buffer = clap_audio_buffer {
+            data32: output.pointers.as_mut_ptr().cast(),
+            data64: ptr::null_mut(),
+            channel_count: block.out_channels as u32,
+            latency: 0,
+            constant_mask: 0,
+        };
+        let process = clap_process {
+            steady_time: -1,
+            frames_count: block.frames as u32,
+            transport: &transport,
+            audio_inputs: &input_buffer,
+            audio_outputs: &mut output_buffer,
+            audio_inputs_count: 1,
+            audio_outputs_count: 1,
+            in_events: &in_events,
+            out_events: &out_events,
+        };
+        p.process.unwrap()(plugin, &process);
+
+        p.stop_processing.unwrap()(plugin);
+        p.deactivate.unwrap()(plugin);
+        p.destroy.unwrap()(plugin);
+    }
+    (CALLS.with_borrow(Clone::clone), output.samples)
+}
+
+fn column<T>(calls: &[Call], of: impl Fn(&Call) -> T) -> Vec<T> {
+    calls.iter().map(of).collect()
+}
+
+fn assert_main_passes_through(calls: &[Call], output: &[Vec<f32>]) {
+    for (channel, samples) in output.iter().enumerate() {
+        let expected: Vec<f32> = (0..samples.len()).map(ramp).collect();
+        assert_eq!(samples, &expected, "main output channel {channel}");
+    }
+    for call in calls {
+        assert_eq!(
+            call.aux_frames, call.frames,
+            "the sidechain has its storage"
+        );
+        assert_eq!(call.aux_peak, 0.0, "an unconnected sidechain is silence");
+    }
+}
+
+fn events() -> Vec<Event> {
+    vec![
+        Event::Note(5),
+        Event::Note(63),
+        Event::Note(64),
+        Event::Note(140),
+        Event::Gain(145, 0.75),
+    ]
+}
+
+#[test]
+fn clap_a_long_block_is_cut_at_the_maximum() {
+    let (calls, output) = run_clap(false, &Block::of(events()));
+    assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+    assert_eq!(
+        column(&calls, |c| c.notes.clone()),
+        [vec![5, 63], vec![0], vec![12]]
+    );
+    assert_eq!(
+        column(&calls, |c| c.gain),
+        [DEFAULT_GAIN, DEFAULT_GAIN, 0.75]
+    );
+    assert_eq!(
+        column(&calls, |c| c.raw.clone()),
+        [vec![], vec![], vec![17]]
+    );
+    assert_main_passes_through(&calls, &output);
+}
+
+#[test]
+fn clap_sample_accurate_automation_cuts_the_pieces_further() {
+    let (calls, output) = run_clap(true, &Block::of(events()));
+    assert_eq!(column(&calls, |c| c.frames), [64, 64, 17, 15]);
+    assert_eq!(
+        column(&calls, |c| c.notes.clone()),
+        [vec![5, 63], vec![0], vec![12], vec![]]
+    );
+    assert_eq!(
+        column(&calls, |c| c.gain),
+        [DEFAULT_GAIN, DEFAULT_GAIN, DEFAULT_GAIN, 0.75]
+    );
+    assert_eq!(
+        column(&calls, |c| c.raw.clone()),
+        [vec![], vec![], vec![], vec![0]]
+    );
+    assert_main_passes_through(&calls, &output);
+}
+
+/// The position `n` samples after sample 0 of the process transport.
+fn ramped(n: f64) -> (f64, f64, f64) {
+    (
+        TEMPO + TEMPO_INC * n,
+        BEATS + (TEMPO * n + TEMPO_INC * n * n / 2.0) / (60.0 * SAMPLE_RATE),
+        SECONDS + n / SAMPLE_RATE,
+    )
+}
+
+fn assert_positions(calls: &[Call], expected: &[(f64, f64, f64)]) {
+    assert_eq!(calls.len(), expected.len());
+    for (i, (call, (tempo, beats, seconds))) in calls.iter().zip(expected).enumerate() {
+        assert!(
+            (call.tempo - tempo).abs() < 1e-9,
+            "tempo of call {i}: {call:?}"
+        );
+        assert!(
+            (call.pos_beats - beats).abs() < 1e-6,
+            "beats of call {i}: {call:?}"
+        );
+        assert!(
+            (call.pos_seconds - seconds).abs() < 1e-6,
+            "seconds of call {i}: {call:?}"
+        );
+    }
+}
+
+#[test]
+fn clap_every_piece_has_its_own_transport_position() {
+    for accurate in [false, true] {
+        let (calls, _) = run_clap(accurate, &Block::of(Vec::new()));
+        assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+        assert_positions(&calls, &[ramped(0.0), ramped(64.0), ramped(128.0)]);
+    }
+}
+
+/// A transport event describes the moment it is at, so positions count from there.
+#[test]
+fn clap_positions_after_a_transport_event_count_from_the_event() {
+    let event = |n: f64| {
+        (
+            90.0,
+            20.0 + 90.0 * n / (60.0 * SAMPLE_RATE),
+            10.0 + n / SAMPLE_RATE,
+        )
+    };
+    for accurate in [false, true] {
+        let block = Block::of(vec![Event::Transport(70, 20.0, 10.0, 90.0)]);
+        let (calls, _) = run_clap(accurate, &block);
+        assert_eq!(column(&calls, |c| c.frames), [64, 6, 64, 26], "{accurate}");
+        assert_positions(
+            &calls,
+            &[ramped(0.0), ramped(64.0), event(0.0), event(64.0)],
+        );
+    }
+}
+
+/// A value timed past the block is not lost: it lands in the last piece.
+#[test]
+fn clap_an_event_timed_past_the_block_lands_in_the_last_piece() {
+    for accurate in [false, true] {
+        let (calls, _) = run_clap(accurate, &Block::of(vec![Event::Gain(200, 0.75)]));
+        assert_eq!(column(&calls, |c| c.frames), [64, 64, 32], "{accurate}");
+        assert_eq!(
+            column(&calls, |c| c.gain),
+            [DEFAULT_GAIN, DEFAULT_GAIN, 0.75]
+        );
+        assert_eq!(calls[2].raw, [31]);
+    }
+}
+
+#[test]
+fn clap_a_missing_output_channel_does_not_cost_the_block() {
+    let mut block = Block::of(Vec::new());
+    block.out_channels = 1;
+    let (calls, output) = run_clap(false, &block);
+    assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+    assert_main_passes_through(&calls, &output);
+}
+
+/// The VST3 host's lists. Windows only, like the other VST3 tests here: the wrapper's main thread is
+/// served by the message loop there.
+#[cfg(target_os = "windows")]
+mod vst3_host {
+    use super::*;
+    use ::vst3::Steinberg::Vst::{
+        AudioBusBuffers, AudioBusBuffers__type0, Event as VstEvent, Event__type0, IAudioProcessor,
+        IAudioProcessorTrait, IComponent, IComponentTrait, IEditController, IEditControllerTrait,
+        IEventList, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
+        IParameterChangesTrait, NoteOnEvent, ParameterInfo, ProcessContext as VstContext,
+        ProcessData, ProcessSetup,
+    };
+    use ::vst3::Steinberg::{
+        IPluginBaseTrait, IPluginFactory, IPluginFactoryTrait, PClassInfo, int32, kResultFalse,
+        kResultOk, tresult,
+    };
+    use ::vst3::{Class, ComPtr, ComWrapper, Interface};
+
+    struct Notes(Vec<u32>);
+
+    impl Class for Notes {
+        type Interfaces = (IEventList,);
+    }
+
+    impl IEventListTrait for Notes {
+        unsafe fn getEventCount(&self) -> int32 {
+            self.0.len() as int32
+        }
+
+        unsafe fn getEvent(&self, index: int32, e: *mut VstEvent) -> tresult {
+            let Some(&time) = self.0.get(index as usize) else {
+                return kResultFalse;
+            };
+            unsafe {
+                e.write(VstEvent {
+                    busIndex: 0,
+                    sampleOffset: time as int32,
+                    ppqPosition: 0.0,
+                    flags: 0,
+                    r#type: 0,
+                    __field0: Event__type0 {
+                        noteOn: NoteOnEvent {
+                            channel: 0,
+                            pitch: 60,
+                            tuning: 0.0,
+                            velocity: 1.0,
+                            length: 0,
+                            noteId: -1,
+                        },
+                    },
+                });
+            }
+            kResultOk
+        }
+
+        unsafe fn addEvent(&self, _: *mut VstEvent) -> tresult {
+            kResultFalse
+        }
+    }
+
+    struct Queue {
+        id: u32,
+        points: Vec<(u32, f64)>,
+    }
+
+    impl Class for Queue {
+        type Interfaces = (IParamValueQueue,);
+    }
+
+    impl IParamValueQueueTrait for Queue {
+        unsafe fn getParameterId(&self) -> u32 {
+            self.id
+        }
+
+        unsafe fn getPointCount(&self) -> int32 {
+            self.points.len() as int32
+        }
+
+        unsafe fn getPoint(&self, index: int32, offset: *mut int32, value: *mut f64) -> tresult {
+            let Some(&(time, point)) = self.points.get(index as usize) else {
+                return kResultFalse;
+            };
+            unsafe {
+                offset.write(time as int32);
+                value.write(point);
+            }
+            kResultOk
+        }
+
+        unsafe fn addPoint(&self, _: int32, _: f64, _: *mut int32) -> tresult {
+            kResultFalse
+        }
+    }
+
+    struct Changes(Vec<ComPtr<IParamValueQueue>>);
+
+    impl Class for Changes {
+        type Interfaces = (IParameterChanges,);
+    }
+
+    impl IParameterChangesTrait for Changes {
+        unsafe fn getParameterCount(&self) -> int32 {
+            self.0.len() as int32
+        }
+
+        unsafe fn getParameterData(&self, index: int32) -> *mut IParamValueQueue {
+            self.0
+                .get(index as usize)
+                .map_or(ptr::null_mut(), |queue| queue.as_ptr())
+        }
+
+        unsafe fn addParameterData(&self, _: *const u32, _: *mut int32) -> *mut IParamValueQueue {
+            ptr::null_mut()
+        }
+    }
+
+    pub fn run(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
+        let raw = if accurate {
+            super::accurate::vst3_factory()
+        } else {
+            plain::vst3_factory()
+        };
+        let factory = unsafe { ComPtr::<IPluginFactory>::from_raw(raw.cast()) }.unwrap();
+        let mut info: PClassInfo = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { factory.getClassInfo(0, &mut info) }, kResultOk);
+        let mut object: *mut c_void = ptr::null_mut();
+        let created = unsafe {
+            factory.createInstance(
+                info.cid.as_ptr(),
+                IComponent::IID.as_ptr().cast(),
+                &mut object,
+            )
+        };
+        assert_eq!(created, kResultOk);
+        let component = unsafe { ComPtr::<IComponent>::from_raw(object.cast()) }.unwrap();
+        assert_eq!(unsafe { component.initialize(ptr::null_mut()) }, kResultOk);
+        let processor = component.cast::<IAudioProcessor>().unwrap();
+        let controller = component.cast::<IEditController>().unwrap();
+        let mut param: ParameterInfo = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { controller.getParameterInfo(0, &mut param) },
+            kResultOk
+        );
+
+        let mut setup = ProcessSetup {
+            processMode: 0,
+            symbolicSampleSize: 0,
+            maxSamplesPerBlock: MAX as i32,
+            sampleRate: SAMPLE_RATE,
+        };
+        unsafe {
+            assert_eq!(processor.setupProcessing(&mut setup), kResultOk);
+            assert_eq!(component.setActive(1), kResultOk);
+            processor.setProcessing(1);
+        }
+        CALLS.with_borrow_mut(Vec::clear);
+
+        let notes: Vec<u32> = block
+            .events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::Note(time) => Some(time),
+                _ => None,
+            })
+            .collect();
+        let points: Vec<(u32, f64)> = block
+            .events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::Gain(time, value) => Some((time, value)),
+                _ => None,
+            })
+            .collect();
+        let events = ComWrapper::new(Notes(notes))
+            .to_com_ptr::<IEventList>()
+            .unwrap();
+        let queues = if points.is_empty() {
+            Vec::new()
+        } else {
+            vec![
+                ComWrapper::new(Queue {
+                    id: param.id,
+                    points,
+                })
+                .to_com_ptr::<IParamValueQueue>()
+                .unwrap(),
+            ]
+        };
+        let changes = ComWrapper::new(Changes(queues))
+            .to_com_ptr::<IParameterChanges>()
+            .unwrap();
+
+        let mut input = Port::new(2, block.frames, ramp);
+        let mut output = Port::new(block.out_channels, block.frames, |_| -1.0);
+        let mut inputs = AudioBusBuffers {
+            numChannels: 2,
+            silenceFlags: 0,
+            __field0: AudioBusBuffers__type0 {
+                channelBuffers32: input.pointers.as_mut_ptr(),
+            },
+        };
+        let mut outputs = AudioBusBuffers {
+            numChannels: block.out_channels as int32,
+            silenceFlags: 0,
+            __field0: AudioBusBuffers__type0 {
+                channelBuffers32: output.pointers.as_mut_ptr(),
+            },
+        };
+        let mut context: VstContext = unsafe { std::mem::zeroed() };
+        // kPlaying, kProjectTimeMusicValid, kTempoValid
+        context.state = (1 << 1) | (1 << 9) | (1 << 10);
+        context.sampleRate = SAMPLE_RATE;
+        context.projectTimeSamples = 1000;
+        context.projectTimeMusic = BEATS;
+        context.tempo = TEMPO;
+
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        data.numSamples = block.frames as i32;
+        data.numInputs = 1;
+        data.numOutputs = 1;
+        data.inputs = &mut inputs;
+        data.outputs = &mut outputs;
+        data.inputEvents = events.as_ptr();
+        data.inputParameterChanges = changes.as_ptr();
+        data.processContext = &mut context;
+        assert_eq!(unsafe { processor.process(&mut data) }, kResultOk);
+
+        unsafe {
+            processor.setProcessing(0);
+            component.setActive(0);
+            component.terminate();
+        }
+        (CALLS.with_borrow(Clone::clone), output.samples)
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_a_long_block_is_cut_at_the_maximum() {
+    let (calls, output) = vst3_host::run(false, &Block::of(events()));
+    assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+    assert_eq!(
+        column(&calls, |c| c.notes.clone()),
+        [vec![5, 63], vec![0], vec![12]]
+    );
+    assert_eq!(
+        column(&calls, |c| c.gain),
+        [DEFAULT_GAIN, DEFAULT_GAIN, 0.75]
+    );
+    assert_eq!(
+        column(&calls, |c| c.raw.clone()),
+        [vec![], vec![], vec![17]]
+    );
+    assert_main_passes_through(&calls, &output);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_sample_accurate_automation_cuts_the_pieces_further() {
+    let (calls, output) = vst3_host::run(true, &Block::of(events()));
+    assert_eq!(column(&calls, |c| c.frames), [64, 64, 17, 15]);
+    assert_eq!(
+        column(&calls, |c| c.notes.clone()),
+        [vec![5, 63], vec![0], vec![12], vec![]]
+    );
+    assert_eq!(
+        column(&calls, |c| c.gain),
+        [DEFAULT_GAIN, DEFAULT_GAIN, DEFAULT_GAIN, 0.75]
+    );
+    assert_eq!(
+        column(&calls, |c| c.raw.clone()),
+        [vec![], vec![], vec![], vec![0]]
+    );
+    assert_main_passes_through(&calls, &output);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_every_piece_has_its_own_transport_position() {
+    for accurate in [false, true] {
+        let (calls, _) = vst3_host::run(accurate, &Block::of(Vec::new()));
+        assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+        assert_eq!(column(&calls, |c| c.pos_samples), [1000, 1064, 1128]);
+        for (call, n) in calls.iter().zip([0.0, 64.0, 128.0]) {
+            let beats = BEATS + n * TEMPO / (60.0 * SAMPLE_RATE);
+            assert!((call.pos_beats - beats).abs() < 1e-9, "{call:?}");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_a_missing_output_channel_does_not_cost_the_block() {
+    let mut block = Block::of(Vec::new());
+    block.out_channels = 1;
+    let (calls, output) = vst3_host::run(false, &block);
+    assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+    assert_main_passes_through(&calls, &output);
+}

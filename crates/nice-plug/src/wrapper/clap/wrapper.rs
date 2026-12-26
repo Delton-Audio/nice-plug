@@ -1509,9 +1509,11 @@ impl<P: ClapPlugin> Wrapper<P> {
         let raw_event = unsafe { &*event };
 
         // Out of bounds events are clamped to the buffer's size
+        // DELTON FORK DELTA: dfix-fork-2: to what is left of the buffer, as `timing` counts from
+        // `current_sample_idx`
         let timing = clamp_input_event_timing(
             raw_event.time - current_sample_idx as u32,
-            total_buffer_len as u32,
+            total_buffer_len.saturating_sub(current_sample_idx) as u32,
         );
 
         let push_event = |input_events: &mut AtomicRefMut<VecDeque<PluginNoteEvent<P>>>,
@@ -2437,15 +2439,29 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                     // If `P::SAMPLE_ACCURATE_AUTOMATION` is set, then we'll split up the audio buffer into
                     // chunks whenever a parameter change occurs
-                    let mut block_start = 0;
-                    let mut block_end = total_buffer_len;
+                    let mut block_start = 0usize;
+                    let mut block_end;
                     let mut event_start_idx = 0;
 
                     // The host may send new transport information as an event. In that case we'll also
                     // split the buffer.
                     let mut transport_info = process.transport;
 
+                    // DELTON FORK DELTA: dfix-fork-2: a host may send a block longer than the maximum
+                    // it activated with. The plugin gets it in pieces no longer than that maximum.
+                    let max_block_len = wrapper
+                        .current_buffer_config
+                        .load()
+                        .map_or(usize::MAX, |config| (config.max_buffer_size as usize).max(1));
+
                     let result = loop {
+                        // DELTON FORK DELTA: dfix-fork-2
+                        let cap = block_start
+                            .saturating_add(max_block_len)
+                            .min(total_buffer_len);
+                        let is_cut = cap < total_buffer_len;
+                        block_end = cap;
+
                         if !process.in_events.is_null() {
                             let split_result = unsafe {
                                 wrapper.handle_in_events_until(
@@ -2455,6 +2471,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                                     total_buffer_len,
                                     event_start_idx,
                                     |next_event| {
+                                        // DELTON FORK DELTA: dfix-fork-2: an event at or after the
+                                        // cut waits for its piece. One timed past the whole block
+                                        // does not end a piece: it is handled in the last one.
+                                        if (*next_event).time as usize >= cap {
+                                            return is_cut;
+                                        }
+
                                         // Always split the buffer on transport information changes (tempo, time
                                         // signature, or position changes), and also split on parameter value
                                         // changes after the current sample if sample accurate automation is
@@ -2492,10 +2515,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                             // process all audio until the end of the buffer.
                             match split_result {
                                 Some((next_param_change_sample_idx, next_param_change_event_idx)) => {
-                                    block_end = next_param_change_sample_idx;
+                                    // DELTON FORK DELTA: dfix-fork-2: never past the cap
+                                    block_end = next_param_change_sample_idx.min(cap);
                                     event_start_idx = next_param_change_event_idx;
                                 }
-                                None => block_end = total_buffer_len,
+                                // DELTON FORK DELTA: dfix-fork-2: every event has been handled, so a
+                                // later piece has none left
+                                None => event_start_idx = u32::MAX as usize,
                             }
                         // DELTON FORK DELTA: a null event queue must not expose the previous call's points.
                         } else if P::RAW_PARAM_AUTOMATION {
@@ -2638,6 +2664,15 @@ impl<P: ClapPlugin> Wrapper<P> {
                         let mut transport = Transport::new(sample_rate);
                         if !transport_info.is_null() {
                             let context = unsafe { &*transport_info };
+                            // DELTON FORK DELTA: dfix-fork-2: the process transport describes sample 0,
+                            // a transport event the sample it is at. Positions count from there.
+                            let described_sample = if std::ptr::eq(transport_info, process.transport)
+                            {
+                                0
+                            } else {
+                                context.header.time as usize
+                            };
+                            let elapsed = block_start.saturating_sub(described_sample);
 
                             transport.playing = context.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
                             transport.recording = context.flags & CLAP_TRANSPORT_IS_RECORDING != 0;
@@ -2645,9 +2680,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                                 Some(context.flags & CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL != 0);
                             if context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0 {
                                 transport.tempo_inc = Some(context.tempo_inc);
-                                if P::SAMPLE_ACCURATE_AUTOMATION && block_start > 0 {
+                                if elapsed > 0 {
                                     transport.tempo =
-                                        Some(context.tempo + context.tempo_inc * block_start as f64);
+                                        Some(context.tempo + context.tempo_inc * elapsed as f64);
                                 } else {
                                     transport.tempo = Some(context.tempo);
                                 }
@@ -2662,12 +2697,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                                 // This is a bit messy, but we'll try to compensate for the block splitting.
                                 // We can't use the functions on the transport information object for this
                                 // because we don't have any sample information.
-                                if P::SAMPLE_ACCURATE_AUTOMATION
-                                    && block_start > 0
-                                    && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
-                                {
+                                if elapsed > 0 && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0) {
                                     // The beat offset integrates the tempo ramp over the skipped samples
-                                    let n = block_start as f64;
+                                    let n = elapsed as f64;
                                     transport.pos_beats = Some(
                                         beats
                                             + (context.tempo * n + context.tempo_inc * n * n / 2.0)
@@ -2681,18 +2713,15 @@ impl<P: ClapPlugin> Wrapper<P> {
                                 let seconds = context.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64;
 
                                 // Same here
-                                if P::SAMPLE_ACCURATE_AUTOMATION
-                                    && block_start > 0
-                                    && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
-                                {
+                                if elapsed > 0 && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0) {
                                     transport.pos_seconds =
-                                        Some(seconds + (block_start as f64 / sample_rate as f64));
+                                        Some(seconds + (elapsed as f64 / sample_rate as f64));
                                 } else {
                                     transport.pos_seconds = Some(seconds);
                                 }
                             }
                             // TODO: CLAP does not mention whether this is behind a flag or not
-                            if P::SAMPLE_ACCURATE_AUTOMATION && block_start > 0 {
+                            if elapsed > 0 {
                                 transport.bar_start_pos_beats = match transport.bar_start_pos_beats() {
                                     Some(updated) => Some(updated),
                                     None => Some(context.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64),
