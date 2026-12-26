@@ -51,7 +51,7 @@ impl AudioWorkgroup {
 // # Safety
 //
 // The implementing wrapper needs to be able to handle concurrent requests, and it should perform
-// the actual callback within [MainThreadQueue::schedule_gui].
+// the actual callback within [MainThreadQueue::post_gui].
 pub trait ProcessContext<P: Plugin> {
     /// The host's parameter automation for this process call, as points sorted by `timing`
     /// (stable: points with equal timing keep the host's order). Empty unless
@@ -88,8 +88,12 @@ pub trait ProcessContext<P: Plugin> {
     /// your task executor.
     fn execute_background(&self, task: P::BackgroundTask);
 
-    /// Execute a task on a background thread using `[Plugin::task_executor]`. As long as creating
+    /// Execute a task on the main thread using `[Plugin::task_executor]`. As long as creating
     /// the `task` is realtime-safe, this operation is too.
+    ///
+    // DELTON FORK DELTA: dfix-fork-1
+    /// The task runs on a later turn of the main thread, never inside this call, also when the
+    /// host calls `process` on its main thread (an offline render).
     ///
     /// # Note
     ///

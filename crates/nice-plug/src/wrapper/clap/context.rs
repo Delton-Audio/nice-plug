@@ -134,8 +134,10 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
         crate::nice_debug_assert!(task_posted, "The task queue is full, dropping task...");
     }
 
+    // DELTON FORK DELTA: dfix-fork-1: `post_gui`, never inline: a host may call `process` on its
+    // main thread (an offline render), and the task must not run inside it.
     fn execute_gui(&self, task: P::BackgroundTask) {
-        let task_posted = self.wrapper.schedule_gui(Task::PluginTask(task));
+        let task_posted = self.wrapper.post_gui(Task::PluginTask(task));
         crate::nice_debug_assert!(task_posted, "The task queue is full, dropping task...");
     }
 

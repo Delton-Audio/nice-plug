@@ -498,6 +498,17 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
         event_loop.schedule_gui(task)
     }
 
+    // DELTON FORK DELTA: dfix-fork-1
+    /// Posts the task for a later turn of the main thread; never runs it inline.
+    ///
+    /// If the task queue is full, then this will return false.
+    #[must_use]
+    pub fn post_gui(&self, task: Task<P>) -> bool {
+        let event_loop = self.event_loop.borrow();
+        let event_loop = event_loop.as_ref().unwrap();
+        event_loop.post_gui(task)
+    }
+
     pub fn set_latency_samples(&self, samples: u32) {
         // This should only change the value if it's actually needed
         let old_latency = self.current_latency.swap(samples, Ordering::SeqCst);

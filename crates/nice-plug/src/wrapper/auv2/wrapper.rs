@@ -887,6 +887,19 @@ impl<P: AuPlugin> Wrapper<P> {
         }
     }
 
+    // DELTON FORK DELTA: dfix-fork-1
+    /// Posts the task for a later turn of the main thread; never runs it inline.
+    ///
+    /// If the task queue is full, then this will return false.
+    #[must_use]
+    pub(super) fn post_gui(&self, task: Task<P>) -> bool {
+        let event_loop = self.event_loop.borrow();
+        match event_loop.as_ref() {
+            Some(event_loop) => event_loop.post_gui(task),
+            None => false,
+        }
+    }
+
     /// The plugin's new latency. Tells the `Latency` property listeners if it changed.
     pub(super) fn set_latency_samples(&self, samples: u32) {
         let old_latency = self.current_latency.swap(samples, Ordering::SeqCst);
