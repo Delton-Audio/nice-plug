@@ -2673,7 +2673,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                             } else {
                                 context.header.time as usize
                             };
-                            let elapsed = block_start.saturating_sub(described_sample);
+                            // A stopped transport does not move, so no piece is past what it says.
+                            // A host that records or pre-rolls is playing.
+                            let elapsed = if context.flags & CLAP_TRANSPORT_IS_PLAYING != 0 {
+                                block_start.saturating_sub(described_sample)
+                            } else {
+                                0
+                            };
 
                             transport.playing = context.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
                             transport.recording = context.flags & CLAP_TRANSPORT_IS_RECORDING != 0;
@@ -2714,7 +2720,8 @@ impl<P: ClapPlugin> Wrapper<P> {
                                 let seconds = context.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64;
 
                                 // Same here
-                                if elapsed > 0 && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0) {
+                                // DELTON FORK DELTA: dfix-fork-2: with or without a tempo
+                                if elapsed > 0 {
                                     transport.pos_seconds =
                                         Some(seconds + (elapsed as f64 / sample_rate as f64));
                                 } else {

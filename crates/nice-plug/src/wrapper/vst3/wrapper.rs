@@ -2064,16 +2064,17 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                 }
 
                                 // We need to compensate for the block splitting here
-                                // DELTON FORK DELTA: dfix-fork-2: for every piece after the first
+                                // DELTON FORK DELTA: dfix-fork-2: for every piece after the first,
+                                // while the transport plays. A stopped one does not move.
+                                let elapsed = if transport.playing { block_start } else { 0 };
                                 transport.pos_samples =
-                                    Some(context.projectTimeSamples + block_start as i64);
+                                    Some(context.projectTimeSamples + elapsed as i64);
                                 #[allow(clippy::unnecessary_cast)]
                                 if context.state & kProjectTimeMusicValid as u32 != 0 {
-                                    if block_start > 0 && (context.state & kTempoValid as u32 != 0)
-                                    {
+                                    if elapsed > 0 && (context.state & kTempoValid as u32 != 0) {
                                         transport.pos_beats = Some(
                                             context.projectTimeMusic
-                                                + (block_start as f64 / sample_rate as f64 / 60.0
+                                                + (elapsed as f64 / sample_rate as f64 / 60.0
                                                     * context.tempo),
                                         );
                                     } else {
@@ -2083,7 +2084,7 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
 
                                 #[allow(clippy::unnecessary_cast)]
                                 if context.state & kBarPositionValid as u32 != 0 {
-                                    if block_start > 0 {
+                                    if elapsed > 0 {
                                         // The transport object knows how to recompute this from the other information
                                         transport.bar_start_pos_beats =
                                             match transport.bar_start_pos_beats() {

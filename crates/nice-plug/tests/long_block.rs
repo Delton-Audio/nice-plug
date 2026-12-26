@@ -31,6 +31,8 @@ struct Call {
     pos_beats: f64,
     pos_seconds: f64,
     pos_samples: i64,
+    bar_start: f64,
+    bar_number: i32,
     aux_frames: usize,
     aux_peak: f32,
 }
@@ -112,6 +114,8 @@ impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
         call.pos_beats = transport.pos_beats.unwrap_or(-1.0);
         call.pos_seconds = transport.pos_seconds.unwrap_or(-1.0);
         call.pos_samples = transport.pos_samples.unwrap_or(-1);
+        call.bar_start = transport.bar_start_pos_beats.unwrap_or(-1.0);
+        call.bar_number = transport.bar_number.unwrap_or(-1);
 
         // The sidechain is added to every main channel: an unconnected one is silence
         let sidechain = &aux.inputs[0].as_slice_immutable()[0];
@@ -189,8 +193,8 @@ fn ramp(i: usize) -> f32 {
 enum Event {
     Note(u32),
     Gain(u32, f64),
-    /// A transport event: time, beats, seconds, tempo.
-    Transport(u32, f64, f64, f64),
+    /// A transport event: time, beats, seconds, tempo, whether it plays.
+    Transport(u32, f64, f64, f64, bool),
 }
 
 struct Block {
@@ -202,6 +206,10 @@ struct Block {
     output_bus: bool,
     /// The channels of the sidechain bus, or `None` for no bus.
     aux_channels: Option<u32>,
+    /// Whether the transport of the block is playing.
+    playing: bool,
+    /// Whether it has a tempo.
+    has_tempo: bool,
 }
 
 impl Block {
@@ -212,6 +220,8 @@ impl Block {
             out_channels: 2,
             output_bus: true,
             aux_channels: None,
+            playing: true,
+            has_tempo: true,
         }
     }
 }
@@ -221,6 +231,10 @@ const BEATS: f64 = 8.0;
 const SECONDS: f64 = 4.0;
 const TEMPO: f64 = 120.0;
 const TEMPO_INC: f64 = 0.001;
+/// The bar the host names. Not the one that follows from [`BEATS`] in 4/4, so that a position that
+/// is worked out again shows.
+const BAR_START: f64 = 4.0;
+const BAR_NUMBER: i32 = 7;
 
 fn clap_transport(
     time: u32,
@@ -253,8 +267,8 @@ fn clap_transport(
         loop_end_beats: 0,
         loop_start_seconds: 0,
         loop_end_seconds: 0,
-        bar_start: 0,
-        bar_number: 0,
+        bar_start: (BAR_START * CLAP_BEATTIME_FACTOR as f64).round() as i64,
+        bar_number: BAR_NUMBER,
         tsig_num: 4,
         tsig_denom: 4,
     }
@@ -378,8 +392,12 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
                     key: -1,
                     value,
                 }),
-                Event::Transport(time, beats, seconds, tempo) => {
-                    Stored::Transport(clap_transport(time, beats, seconds, tempo, 0.0))
+                Event::Transport(time, beats, seconds, tempo, playing) => {
+                    let mut transport = clap_transport(time, beats, seconds, tempo, 0.0);
+                    if !playing {
+                        transport.flags &= !CLAP_TRANSPORT_IS_PLAYING;
+                    }
+                    Stored::Transport(transport)
                 }
             })
             .collect();
@@ -392,7 +410,13 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
             ctx: ptr::null_mut(),
             try_push: Some(try_push),
         };
-        let transport = clap_transport(0, BEATS, SECONDS, TEMPO, TEMPO_INC);
+        let mut transport = clap_transport(0, BEATS, SECONDS, TEMPO, TEMPO_INC);
+        if !block.playing {
+            transport.flags &= !CLAP_TRANSPORT_IS_PLAYING;
+        }
+        if !block.has_tempo {
+            transport.flags &= !CLAP_TRANSPORT_HAS_TEMPO;
+        }
         let mut aux = Port::new(1, block.frames, ramp);
         let buffer = |pointers: *mut *mut f32, channel_count: u32| clap_audio_buffer {
             data32: pointers.cast(),
@@ -637,7 +661,7 @@ fn clap_positions_after_a_transport_event_count_from_the_event() {
         )
     };
     for accurate in [false, true] {
-        let block = Block::of(vec![Event::Transport(70, 20.0, 10.0, 90.0)]);
+        let block = Block::of(vec![Event::Transport(70, 20.0, 10.0, 90.0, true)]);
         let (calls, _) = run_clap(accurate, &block);
         assert_eq!(column(&calls, |c| c.frames), [64, 6, 64, 26], "{accurate}");
         assert_positions(
@@ -658,6 +682,59 @@ fn clap_an_event_timed_past_the_block_lands_in_the_last_piece() {
             [DEFAULT_GAIN, DEFAULT_GAIN, 0.75]
         );
         assert_eq!(calls[2].raw, [31]);
+    }
+}
+
+#[test]
+fn clap_a_stopped_transport_is_the_same_for_every_piece() {
+    for accurate in [false, true] {
+        let mut block = Block::of(Vec::new());
+        block.playing = false;
+        let (calls, _) = run_clap(accurate, &block);
+        assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+        assert_positions(&calls, &[ramped(0.0); 3]);
+        assert_eq!(
+            column(&calls, |c| c.bar_start),
+            [BAR_START; 3],
+            "{accurate}"
+        );
+        assert_eq!(column(&calls, |c| c.bar_number), [BAR_NUMBER; 3]);
+    }
+}
+
+/// Each piece follows the transport that describes it: the block's, or the last event before it.
+#[test]
+fn clap_a_transport_event_starts_and_stops_the_position() {
+    let event = |n: f64| {
+        (
+            90.0,
+            20.0 + 90.0 * n / (60.0 * SAMPLE_RATE),
+            10.0 + n / SAMPLE_RATE,
+        )
+    };
+    for accurate in [false, true] {
+        let block = Block::of(vec![Event::Transport(70, 20.0, 10.0, 90.0, false)]);
+        let (calls, _) = run_clap(accurate, &block);
+        assert_positions(&calls, &[ramped(0.0), ramped(64.0), event(0.0), event(0.0)]);
+
+        let mut block = Block::of(vec![Event::Transport(70, 20.0, 10.0, 90.0, true)]);
+        block.playing = false;
+        let (calls, _) = run_clap(accurate, &block);
+        assert_positions(&calls, &[ramped(0.0), ramped(0.0), event(0.0), event(64.0)]);
+    }
+}
+
+#[test]
+fn clap_seconds_move_without_a_tempo() {
+    for accurate in [false, true] {
+        let mut block = Block::of(Vec::new());
+        block.has_tempo = false;
+        let (calls, _) = run_clap(accurate, &block);
+        assert_eq!(calls.len(), 3);
+        for (call, n) in calls.iter().zip([0.0, 64.0, 128.0]) {
+            let seconds = SECONDS + n / SAMPLE_RATE;
+            assert!((call.pos_seconds - seconds).abs() < 1e-6, "{call:?}");
+        }
     }
 }
 
@@ -884,8 +961,14 @@ mod vst3_host {
             },
         };
         let mut context: VstContext = unsafe { std::mem::zeroed() };
-        // kPlaying, kProjectTimeMusicValid, kTempoValid
-        context.state = (1 << 1) | (1 << 9) | (1 << 10);
+        // kProjectTimeMusicValid, kTempoValid, kBarPositionValid, kTimeSigValid
+        context.state = (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13);
+        if block.playing {
+            context.state |= 1 << 1; // kPlaying
+        }
+        context.barPositionMusic = BAR_START;
+        context.timeSigNumerator = 4;
+        context.timeSigDenominator = 4;
         context.sampleRate = SAMPLE_RATE;
         context.projectTimeSamples = 1000;
         context.projectTimeMusic = BEATS;
@@ -963,6 +1046,20 @@ fn vst3_every_piece_has_its_own_transport_position() {
             let beats = BEATS + n * TEMPO / (60.0 * SAMPLE_RATE);
             assert!((call.pos_beats - beats).abs() < 1e-9, "{call:?}");
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_a_stopped_transport_is_the_same_for_every_piece() {
+    for accurate in [false, true] {
+        let mut block = Block::of(Vec::new());
+        block.playing = false;
+        let (calls, _) = vst3_host::run(accurate, &block);
+        assert_eq!(column(&calls, |c| c.frames), [64, 64, 32]);
+        assert_eq!(column(&calls, |c| c.pos_samples), [1000; 3], "{accurate}");
+        assert_eq!(column(&calls, |c| c.pos_beats), [BEATS; 3]);
+        assert_eq!(column(&calls, |c| c.bar_start), [BAR_START; 3]);
     }
 }
 
