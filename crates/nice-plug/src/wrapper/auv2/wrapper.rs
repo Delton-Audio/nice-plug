@@ -1190,10 +1190,11 @@ impl<P: AuPlugin> Wrapper<P> {
 
     // DELTON FORK DELTA: au-4b
     fn queue_midi_in(&self, offset: u32, bytes: &[u8]) {
-        if let Some(event) = midi::midi_in_event::<P::SysExMessage>(P::MIDI_INPUT, offset, bytes) {
-            if self.midi_in.push(event).is_err() {
-                self.midi_in_overflowed.store(true, Ordering::Relaxed);
-            }
+        // DELTON FORK DELTA: dfix-fork-2: the conditions joined, for clippy
+        if let Some(event) = midi::midi_in_event::<P::SysExMessage>(P::MIDI_INPUT, offset, bytes)
+            && self.midi_in.push(event).is_err()
+        {
+            self.midi_in_overflowed.store(true, Ordering::Relaxed);
         }
     }
 

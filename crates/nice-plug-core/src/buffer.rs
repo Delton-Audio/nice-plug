@@ -169,6 +169,8 @@ mod miri {
         assert_eq!(real_buffers[0][0], 0.003);
     }
 
+    // DELTON FORK DELTA: dfix-fork-2: an upstream test, left as it is written
+    #[allow(clippy::needless_range_loop)]
     #[test]
     fn repeated_slices() {
         let mut real_buffers = vec![vec![0.0; 512]; 2];

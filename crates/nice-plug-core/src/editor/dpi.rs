@@ -52,8 +52,9 @@ impl<P: Pixel> NativeSize<P> {
             let _ = physical_size;
 
             Self {
-                width: logical_size.width.cast(),
-                height: logical_size.height.cast(),
+                // DELTON FORK DELTA: dfix-fork-2: the trait's `cast`, whatever `f64` may get
+                width: Pixel::cast(logical_size.width),
+                height: Pixel::cast(logical_size.height),
             }
         }
 

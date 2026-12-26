@@ -104,6 +104,9 @@ mod tests {
     }
 
     #[test]
+    // DELTON FORK DELTA: dfix-fork-2: the constants are `i32` on this binding only; others have
+    // another type, which `setup` does not take
+    #[allow(clippy::unnecessary_cast)]
     fn the_config_carries_this_setups_process_mode() {
         let offline = buffer_config_for_setup(&setup(ProcessModes_::kOffline as i32));
         assert_eq!(offline.process_mode, ProcessMode::Offline);

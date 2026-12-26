@@ -2251,15 +2251,14 @@ impl<P: ClapPlugin> Wrapper<P> {
             // DELTON FORK DELTA: announce a latency change inside activate, where CLAP allows it.
             if result {
                 let mut announce = wrapper.latency_changed.swap(false, Ordering::SeqCst);
-                if let Some(samples) = activate_context.pending_requests.latency_changed.take() {
-                    if wrapper.current_latency.swap(samples, Ordering::SeqCst) != samples {
-                        announce = true;
-                    }
+                // DELTON FORK DELTA: dfix-fork-2: the conditions joined, for clippy
+                if let Some(samples) = activate_context.pending_requests.latency_changed.take()
+                    && wrapper.current_latency.swap(samples, Ordering::SeqCst) != samples
+                {
+                    announce = true;
                 }
-                if announce {
-                    if let Some(host_latency) = &*wrapper.host_latency.borrow() {
-                        unsafe_clap_call! { host_latency=>changed(&*wrapper.host_callback) };
-                    }
+                if announce && let Some(host_latency) = &*wrapper.host_latency.borrow() {
+                    unsafe_clap_call! { host_latency=>changed(&*wrapper.host_callback) };
                 }
             }
 
@@ -4170,15 +4169,16 @@ impl<P: ClapPlugin> Wrapper<P> {
             // released before the code below takes it again
             {
                 let mut open = wrapper.offline_ui.lock();
-                if let Some((editor, _)) = open.as_mut() {
-                    if editor.set_scale(scale) {
-                        let (pixel_width, pixel_height) = editor.pixel_size();
-                        unsafe {
-                            *width = pixel_width;
-                            *height = pixel_height;
-                        }
-                        return true;
+                // DELTON FORK DELTA: dfix-fork-2: the conditions joined, for clippy
+                if let Some((editor, _)) = open.as_mut()
+                    && editor.set_scale(scale)
+                {
+                    let (pixel_width, pixel_height) = editor.pixel_size();
+                    unsafe {
+                        *width = pixel_width;
+                        *height = pixel_height;
                     }
+                    return true;
                 }
             }
 

@@ -464,7 +464,8 @@ mod miri {
         u16strlcpy(&mut dest, "Hello, world!");
 
         assert_eq!(
-            unsafe { U16CStr::from_ptr_str(dest.as_ptr() as *const u16) }
+            // DELTON FORK DELTA: dfix-fork-2: no cast to the same pointer type
+            unsafe { U16CStr::from_ptr_str(dest.as_ptr()) }
                 .to_string()
                 .unwrap(),
             "Hello, world!"
@@ -477,7 +478,8 @@ mod miri {
         u16strlcpy(&mut dest, "Hello, world!");
 
         assert_eq!(
-            unsafe { U16CStr::from_ptr_str(dest.as_ptr() as *const u16) }
+            // DELTON FORK DELTA: dfix-fork-2: no cast to the same pointer type
+            unsafe { U16CStr::from_ptr_str(dest.as_ptr()) }
                 .to_string()
                 .unwrap(),
             "Hello"
