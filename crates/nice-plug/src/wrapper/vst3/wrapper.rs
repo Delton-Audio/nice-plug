@@ -2024,6 +2024,8 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                             // case it still did something unexpected that we did not catch we'll still try
                             // to prevent processing audio when the slices don't contain the values we
                             // expect.
+                            // DELTON FORK DELTA: dfix-fork-2: no assertion for it, as a host may
+                            // do so and logging allocates on the audio thread
                             let mut buffer_is_valid = true;
                             for output_buffer_slice in
                                 buffers.main_buffer.as_slice_immutable().iter().chain(
@@ -2038,7 +2040,6 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                     break;
                                 }
                             }
-                            crate::nice_debug_assert!(buffer_is_valid);
 
                             // Some of the fields are left empty because VST3 does not provide this
                             // information, but the methods on [`Transport`] can reconstruct these values

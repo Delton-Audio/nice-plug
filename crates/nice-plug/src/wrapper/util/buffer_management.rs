@@ -359,13 +359,8 @@ impl BufferManager {
             // the pointers are missing for whatever reason that might be. DELTON FORK DELTA: a
             // missing port is legal (an unconnected sidechain, or a VST3 host that deactivated the
             // bus), so it is no longer a debug assertion: that logged, and logging allocates on
-            // the audio thread.
-            if let Some(input_channel_pointers) = input_channel_pointers {
-                crate::nice_debug_assert_eq!(
-                    input_channel_pointers.num_channels,
-                    input_storage.len()
-                );
-            }
+            // the audio thread. DELTON FORK DELTA: dfix-fork-2: nor is a port with fewer channels
+            // than the layout.
             unsafe {
                 input_buffer.set_slices(num_samples, |input_slices| {
                     // Since we initialized both `input_buffer` and `input_storage` this invariant

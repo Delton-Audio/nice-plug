@@ -127,7 +127,9 @@ impl<'a> Buffer<'a> {
         update(&mut self.output_slices);
 
         #[cfg(debug_assertions)]
-        for slice in &self.output_slices {
+        // DELTON FORK DELTA: dfix-fork-2: an empty slice is a channel the host did not deliver, which
+        // is legal, and logging allocates on the audio thread
+        for slice in self.output_slices.iter().filter(|slice| !slice.is_empty()) {
             use crate::nice_debug_assert_eq;
 
             nice_debug_assert_eq!(slice.len(), num_samples);

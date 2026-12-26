@@ -2,6 +2,9 @@
 //! A block longer than the `max_buffer_size` of the activation reaches the plugin in pieces no
 //! longer than that, with everything (events, transport, buffers) where it belongs in its piece.
 //! The test is the host, for CLAP and for VST3.
+//!
+//! Also here, as it takes the same host: a legal block that is short of channels logs nothing, since
+//! logging allocates on the audio thread.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
@@ -195,6 +198,10 @@ struct Block {
     events: Vec<Event>,
     /// The channels of the main output the host delivers.
     out_channels: usize,
+    /// Whether the host delivers a main output bus at all.
+    output_bus: bool,
+    /// The channels of the sidechain bus, or `None` for no bus.
+    aux_channels: Option<u32>,
 }
 
 impl Block {
@@ -203,6 +210,8 @@ impl Block {
             frames: LONG,
             events,
             out_channels: 2,
+            output_bus: true,
+            aux_channels: None,
         }
     }
 }
@@ -384,13 +393,18 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
             try_push: Some(try_push),
         };
         let transport = clap_transport(0, BEATS, SECONDS, TEMPO, TEMPO_INC);
-        let input_buffer = clap_audio_buffer {
-            data32: input.pointers.as_mut_ptr().cast(),
+        let mut aux = Port::new(1, block.frames, ramp);
+        let buffer = |pointers: *mut *mut f32, channel_count: u32| clap_audio_buffer {
+            data32: pointers.cast(),
             data64: ptr::null_mut(),
-            channel_count: 2,
+            channel_count,
             latency: 0,
             constant_mask: 0,
         };
+        let input_buffers = [
+            buffer(input.pointers.as_mut_ptr(), 2),
+            buffer(aux.pointers.as_mut_ptr(), block.aux_channels.unwrap_or(0)),
+        ];
         let mut output_buffer = clap_audio_buffer {
             data32: output.pointers.as_mut_ptr().cast(),
             data64: ptr::null_mut(),
@@ -402,20 +416,112 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
             steady_time: -1,
             frames_count: block.frames as u32,
             transport: &transport,
-            audio_inputs: &input_buffer,
+            audio_inputs: input_buffers.as_ptr(),
             audio_outputs: &mut output_buffer,
-            audio_inputs_count: 1,
-            audio_outputs_count: 1,
+            audio_inputs_count: 1 + u32::from(block.aux_channels.is_some()),
+            audio_outputs_count: u32::from(block.output_bus),
             in_events: &in_events,
             out_events: &out_events,
         };
-        p.process.unwrap()(plugin, &process);
+        logging_to_the_test(|| p.process.unwrap()(plugin, &process));
 
         p.stop_processing.unwrap()(plugin);
         p.deactivate.unwrap()(plugin);
         p.destroy.unwrap()(plugin);
     }
     (CALLS.with_borrow(Clone::clone), output.samples)
+}
+
+thread_local! {
+    /// What was logged while `process` ran.
+    static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps every log message in [`LOGGED`].
+struct Capture;
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{value:?}");
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        LOGGED.with_borrow_mut(|logged| logged.push(message.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn logging_to_the_test<R>(f: impl FnOnce() -> R) -> R {
+    LOGGED.with_borrow_mut(Vec::clear);
+    tracing::subscriber::with_default(Capture, f)
+}
+
+/// The legal blocks that are short of channels, and whether the plugin processes each: a sidechain
+/// bus without its channel, a main output bus without channels, and no output bus.
+fn short_blocks() -> [(&'static str, Block, usize); 3] {
+    let block = || Block {
+        frames: MAX,
+        ..Block::of(Vec::new())
+    };
+    [
+        (
+            "short sidechain",
+            Block {
+                aux_channels: Some(0),
+                ..block()
+            },
+            1,
+        ),
+        (
+            "output without channels",
+            Block {
+                out_channels: 0,
+                ..block()
+            },
+            0,
+        ),
+        (
+            "no output bus",
+            Block {
+                output_bus: false,
+                ..block()
+            },
+            0,
+        ),
+    ]
+}
+
+#[test]
+fn clap_a_block_short_of_channels_logs_nothing() {
+    for (name, block, processed) in short_blocks() {
+        let (calls, _) = run_clap(false, &block);
+        assert_eq!(calls.len(), processed, "{name}");
+        assert_eq!(LOGGED.with_borrow(Clone::clone), [""; 0], "{name}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_a_block_short_of_channels_logs_nothing() {
+    for (name, block, processed) in short_blocks() {
+        let (calls, _) = vst3_host::run(false, &block);
+        // A VST3 host without output buses flushes parameters: nothing to process either
+        assert_eq!(calls.len(), processed, "{name}");
+        assert_eq!(LOGGED.with_borrow(Clone::clone), [""; 0], "{name}");
+    }
 }
 
 fn column<T>(calls: &[Call], of: impl Fn(&Call) -> T) -> Vec<T> {
@@ -758,13 +864,18 @@ mod vst3_host {
 
         let mut input = Port::new(2, block.frames, ramp);
         let mut output = Port::new(block.out_channels, block.frames, |_| -1.0);
-        let mut inputs = AudioBusBuffers {
-            numChannels: 2,
+        let mut aux = Port::new(1, block.frames, ramp);
+        let bus = |pointers: *mut *mut f32, channels: u32| AudioBusBuffers {
+            numChannels: channels as int32,
             silenceFlags: 0,
             __field0: AudioBusBuffers__type0 {
-                channelBuffers32: input.pointers.as_mut_ptr(),
+                channelBuffers32: pointers,
             },
         };
+        let mut inputs = [
+            bus(input.pointers.as_mut_ptr(), 2),
+            bus(aux.pointers.as_mut_ptr(), block.aux_channels.unwrap_or(0)),
+        ];
         let mut outputs = AudioBusBuffers {
             numChannels: block.out_channels as int32,
             silenceFlags: 0,
@@ -782,14 +893,15 @@ mod vst3_host {
 
         let mut data: ProcessData = unsafe { std::mem::zeroed() };
         data.numSamples = block.frames as i32;
-        data.numInputs = 1;
-        data.numOutputs = 1;
-        data.inputs = &mut inputs;
+        data.numInputs = 1 + int32::from(block.aux_channels.is_some());
+        data.numOutputs = int32::from(block.output_bus);
+        data.inputs = inputs.as_mut_ptr();
         data.outputs = &mut outputs;
         data.inputEvents = events.as_ptr();
         data.inputParameterChanges = changes.as_ptr();
         data.processContext = &mut context;
-        assert_eq!(unsafe { processor.process(&mut data) }, kResultOk);
+        let result = logging_to_the_test(|| unsafe { processor.process(&mut data) });
+        assert_eq!(result, kResultOk);
 
         unsafe {
             processor.setProcessing(0);

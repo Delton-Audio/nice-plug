@@ -1415,7 +1415,9 @@ impl<P: ClapPlugin> Wrapper<P> {
         // shouldn't have to think about interleaving events here
         let sample_rate = self.current_buffer_config.load().map(|c| c.sample_rate);
         while let Some(change) = self.output_parameter_events.pop() {
-            let push_successful = match change {
+            // DELTON FORK DELTA: dfix-fork-2: the host may refuse an event (`try_push` returns
+            // false). That is no assertion: this runs in `process`, and logging allocates.
+            let _pushed = match change {
                 OutputParamEvent::BeginGesture { param_hash } => {
                     let event = clap_event_param_gesture {
                         header: clap_event_header {
@@ -1480,8 +1482,6 @@ impl<P: ClapPlugin> Wrapper<P> {
                     }
                 }
             };
-
-            crate::nice_debug_assert!(push_successful);
         }
     }
 
@@ -2638,6 +2638,8 @@ impl<P: ClapPlugin> Wrapper<P> {
                         // does this for bypassed VST3 plugins) or a block longer than the maximum, it
                         // leaves output buffers as empty slices, and we'll skip audio processing. The
                         // auxiliary input buffers always point to valid storage.
+                        // DELTON FORK DELTA: dfix-fork-2: no assertion for it, as a host may do so
+                        // and logging allocates on the audio thread
                         let mut buffer_is_valid = true;
                         for output_buffer_slice in buffers.main_buffer.as_slice_immutable().iter().chain(
                             buffers
@@ -2651,7 +2653,6 @@ impl<P: ClapPlugin> Wrapper<P> {
                             }
                         }
 
-                        crate::nice_debug_assert!(buffer_is_valid);
 
                         // Some of the fields are left empty because CLAP does not provide this information,
                         // but the methods on [`Transport`] can reconstruct these values from the other
