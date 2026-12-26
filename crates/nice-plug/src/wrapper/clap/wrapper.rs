@@ -2605,12 +2605,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                             })
                         };
 
-                        // If the host does not provide outputs or if it does not provide the required
-                        // number of channels (should not happen, but Ableton Live does this for bypassed
-                        // VST3 plugins) then we'll skip audio processing. In that case
-                        // `buffer_manager.create_buffers` will have set one or more of the output buffers
-                        // to empty slices since there is no storage to point them to. The auxiliary input
-                        // buffers always point to valid storage.
+                        // DELTON FORK DELTA: dfix-fork-1
+                        // A host that delivers fewer output channels than the layout has still gets
+                        // the plugin processed: `buffer_manager.create_buffers` points the missing
+                        // channels at scratch storage. With no main output channel at all (Ableton Live
+                        // does this for bypassed VST3 plugins) or a block longer than the maximum, it
+                        // leaves output buffers as empty slices, and we'll skip audio processing. The
+                        // auxiliary input buffers always point to valid storage.
                         let mut buffer_is_valid = true;
                         for output_buffer_slice in buffers.main_buffer.as_slice_immutable().iter().chain(
                             buffers

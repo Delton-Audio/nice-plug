@@ -43,6 +43,12 @@ pub struct BufferManager {
     aux_input_storage: Vec<Vec<Vec<f32>>>,
 
     aux_output_buffers: Vec<Buffer<'static>>,
+
+    // DELTON FORK DELTA: dfix-fork-1
+    /// Storage for the output channels a host does not deliver, one block for each output channel
+    /// of the layout. What the plugin leaves in it is thrown away.
+    main_output_scratch: Vec<Vec<f32>>,
+    aux_output_scratch: Vec<Vec<Vec<f32>>>,
 }
 
 // SAFETY: The raw pointers in the `ChannelPointers` fields/vectors are only used as scratch storage
@@ -144,6 +150,20 @@ impl BufferManager {
             aux_input_storage,
 
             aux_output_buffers,
+
+            // DELTON FORK DELTA: dfix-fork-1: allocated here, never in `create_buffers()`
+            main_output_scratch: vec![
+                vec![0.0; max_buffer_size];
+                audio_io_layout
+                    .main_output_channels
+                    .map(NonZeroU32::get)
+                    .unwrap_or(0) as usize
+            ],
+            aux_output_scratch: audio_io_layout
+                .aux_output_ports
+                .iter()
+                .map(|num_channels| vec![vec![0.0; max_buffer_size]; num_channels.get() as usize])
+                .collect(),
         }
     }
 
@@ -154,8 +174,14 @@ impl BufferManager {
     /// channel) are filled with zeroes.
     ///
     /// `sample_offset` and `num_samples` can be used to slice a set of host channel pointers for
-    /// sample accurate automation. If any of the outputs are missing because the host hasn't
-    /// provided enough channels or outputs, then they will be replaced by empty slices.
+    /// sample accurate automation.
+    ///
+    // DELTON FORK DELTA: dfix-fork-1
+    /// Where the host delivers at least one main output channel, every other output channel it did
+    /// not deliver (main or auxiliary) gets storage of its own, which starts the block like a
+    /// delivered one: a main channel with its input copied in, anything else with silence. Where it
+    /// delivers no main output channel, or for a block longer than the maximum, the missing outputs
+    /// are empty slices, and the caller skips processing.
     ///
     /// # Panics
     ///
@@ -182,6 +208,11 @@ impl BufferManager {
             aux_input_channel_pointers: &mut self.aux_input_channel_pointers,
             aux_output_channel_pointers: &mut self.aux_output_channel_pointers,
         });
+
+        // DELTON FORK DELTA: dfix-fork-1
+        let has_main_output = self
+            .main_output_channel_pointers
+            .is_some_and(|pointers| pointers.num_channels > 0);
 
         // The main buffer points directly to the main output pointers
         unsafe {
@@ -213,14 +244,37 @@ impl BufferManager {
                         let first_unused = output_channel_pointers
                             .num_channels
                             .min(output_slices.len());
-                        output_slices[first_unused..].fill_with(|| &mut [])
-                    }
-                    None => {
-                        crate::nice_debug_assert_eq!(output_slices.len(), 0);
 
-                        // Same as above
-                        output_slices.fill_with(|| &mut [])
+                        // DELTON FORK DELTA: dfix-fork-1: the channels the host did not deliver.
+                        // Filled before the input is copied into the delivered ones below, so a
+                        // host's aliasing cannot overwrite it first.
+                        for (channel_idx, (output_slice, storage)) in output_slices
+                            .iter_mut()
+                            .zip(self.main_output_scratch.iter_mut())
+                            .enumerate()
+                            .skip(first_unused)
+                        {
+                            if !has_main_output {
+                                *output_slice = &mut [];
+                                continue;
+                            }
+
+                            let input = self
+                                .main_input_channel_pointers
+                                .filter(|pointers| channel_idx < pointers.num_channels)
+                                .map(|pointers| {
+                                    let pointer = *pointers.ptrs.as_ptr().add(channel_idx);
+                                    std::slice::from_raw_parts(
+                                        pointer.add(sample_offset),
+                                        num_samples,
+                                    )
+                                });
+                            *output_slice = scratch_channel(storage, num_samples, input);
+                        }
                     }
+                    // DELTON FORK DELTA: dfix-fork-1: no assertion that the layout has no main
+                    // output: a host may deliver none (and logging allocates on the audio thread)
+                    None => output_slices.fill_with(|| &mut []),
                 }
             });
         }
@@ -263,7 +317,10 @@ impl BufferManager {
             if input_channel_pointers.num_channels < output_channel_pointers.num_channels {
                 unsafe {
                     self.main_buffer.set_slices(num_samples, |output_slices| {
-                        for slice in &mut output_slices[input_channel_pointers.num_channels..] {
+                        // DELTON FORK DELTA: dfix-fork-1: capped at the slots that exist
+                        let first_silent =
+                            input_channel_pointers.num_channels.min(output_slices.len());
+                        for slice in &mut output_slices[first_silent..] {
                             slice.fill(0.0);
                         }
                     });
@@ -341,51 +398,50 @@ impl BufferManager {
 
         // The auxiliary output buffers can point directly to the host's buffers. This logic is the
         // same as the main outputs, minus the copying of input cdata
-        for (output_channel_pointers, output_buffer) in self
-            .aux_output_channel_pointers
-            .iter()
-            .zip(self.aux_output_buffers.iter_mut())
+        for (output_channel_pointers, (output_scratch, output_buffer)) in
+            self.aux_output_channel_pointers.iter().zip(
+                self.aux_output_scratch
+                    .iter_mut()
+                    .zip(self.aux_output_buffers.iter_mut()),
+            )
         {
             unsafe {
                 output_buffer.set_slices(num_samples, |output_slices| {
-                    match output_channel_pointers {
-                        Some(output_channel_pointers) => {
-                            crate::nice_debug_assert_eq!(
-                                output_slices.len(),
-                                output_channel_pointers.num_channels
+                    // DELTON FORK DELTA: dfix-fork-1: a host may deliver fewer channels than the
+                    // port has, or none, so neither is asserted against
+                    let delivered = output_channel_pointers
+                        .map_or(0, |pointers| pointers.num_channels.min(output_slices.len()));
+
+                    if let Some(output_channel_pointers) = output_channel_pointers {
+                        for (channel_idx, output_slice) in
+                            output_slices.iter_mut().enumerate().take(delivered)
+                        {
+                            let output_channel_pointer =
+                                output_channel_pointers.ptrs.as_ptr().add(channel_idx);
+
+                            *output_slice = std::slice::from_raw_parts_mut(
+                                (*output_channel_pointer).add(sample_offset),
+                                num_samples,
                             );
-                            for (channel_idx, output_slice) in output_slices
-                                .iter_mut()
-                                .enumerate()
-                                .take(output_channel_pointers.num_channels)
-                            {
-                                let output_channel_pointer =
-                                    output_channel_pointers.ptrs.as_ptr().add(channel_idx);
 
-                                *output_slice = std::slice::from_raw_parts_mut(
-                                    (*output_channel_pointer).add(sample_offset),
-                                    num_samples,
-                                );
-
-                                // The host may not zero out the buffers, and assume the plugin always
-                                // write something there
-                                output_slice.fill(0.0);
-                            }
-
-                            // If the caller/host should have provided buffer pointers but didn't then
-                            // we must get rid of any dangling slices. DELTON FORK DELTA: capped, as
-                            // for the main output above.
-                            let first_unused = output_channel_pointers
-                                .num_channels
-                                .min(output_slices.len());
-                            output_slices[first_unused..].fill_with(|| &mut [])
+                            // The host may not zero out the buffers, and assume the plugin always
+                            // write something there
+                            output_slice.fill(0.0);
                         }
-                        None => {
-                            crate::nice_debug_assert_eq!(output_slices.len(), 0);
+                    }
 
-                            // Same as above
-                            output_slices.fill_with(|| &mut [])
-                        }
+                    // The channels the host did not deliver: scratch storage when the block is
+                    // processed, else no dangling slices.
+                    for (output_slice, storage) in output_slices
+                        .iter_mut()
+                        .zip(output_scratch.iter_mut())
+                        .skip(delivered)
+                    {
+                        *output_slice = if has_main_output {
+                            scratch_channel(storage, num_samples, None)
+                        } else {
+                            &mut []
+                        };
                     }
                 });
             }
@@ -402,6 +458,29 @@ impl BufferManager {
             })
         }
     }
+}
+
+// DELTON FORK DELTA: dfix-fork-1
+/// `num_samples` of `storage` for a channel the host did not deliver, holding `input` or silence.
+/// Empty for a block longer than the storage was sized for: it never grows on the audio thread.
+///
+/// # Safety
+///
+/// The storage must not be touched again while the slice is in use.
+unsafe fn scratch_channel<'a>(
+    storage: &mut Vec<f32>,
+    num_samples: usize,
+    input: Option<&[f32]>,
+) -> &'a mut [f32] {
+    if num_samples > storage.capacity() {
+        return &mut [];
+    }
+    storage.resize(num_samples, 0.0);
+    match input {
+        Some(input) => storage.copy_from_slice(input),
+        None => storage.fill(0.0),
+    }
+    unsafe { &mut *(storage.as_mut_slice() as *mut [f32]) }
 }
 
 #[cfg(any(miri, test))]
@@ -576,7 +655,111 @@ mod miri {
 
         let main = buffers.main_buffer.as_slice_immutable();
         assert_eq!(main[0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
-        assert_eq!(main[1].len(), 0);
+        // DELTON FORK DELTA: dfix-fork-1: the channel the host did not deliver has scratch storage,
+        // with the input copied into it as into a delivered one
+        assert_eq!(main[1], [-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0]);
         assert_eq!(output_storage[0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    // DELTON FORK DELTA: dfix-fork-1
+    #[test]
+    fn channels_the_host_did_not_deliver_get_their_own_scratch_storage() {
+        const SAMPLES: usize = 8;
+        const LAYOUT: AudioIOLayout = AudioIOLayout {
+            main_input_channels: Some(new_nonzero_u32(1)),
+            main_output_channels: Some(new_nonzero_u32(3)),
+            aux_input_ports: &[],
+            aux_output_ports: &[new_nonzero_u32(2)],
+            names: PortNames::const_default(),
+        };
+
+        let mut input_storage = [vec![1.0f32; SAMPLES]];
+        let mut output_storage = [vec![9.0f32; SAMPLES]];
+        let mut aux_storage = [vec![9.0f32; SAMPLES]];
+        let mut input_pointers = [input_storage[0].as_mut_ptr()];
+        let mut output_pointers = [output_storage[0].as_mut_ptr()];
+        let mut aux_pointers = [aux_storage[0].as_mut_ptr()];
+        let input = ChannelPointers {
+            ptrs: NonNull::new(input_pointers.as_mut_ptr()).unwrap(),
+            num_channels: 1,
+        };
+        let output = ChannelPointers {
+            ptrs: NonNull::new(output_pointers.as_mut_ptr()).unwrap(),
+            num_channels: 1,
+        };
+        let aux = ChannelPointers {
+            ptrs: NonNull::new(aux_pointers.as_mut_ptr()).unwrap(),
+            num_channels: 1,
+        };
+
+        let mut buffer_manager = BufferManager::for_audio_io_layout(SAMPLES, LAYOUT);
+        // Twice: what the plugin left in the scratch storage is gone at the next block
+        for _ in 0..2 {
+            let buffers = unsafe {
+                buffer_manager.create_buffers(0, SAMPLES, |sources| {
+                    *sources.main_input_channel_pointers = Some(input);
+                    *sources.main_output_channel_pointers = Some(output);
+                    sources.aux_output_channel_pointers[0] = Some(aux);
+                })
+            };
+            let main = buffers.main_buffer.as_slice_immutable();
+            assert_eq!(main[0], [1.0; SAMPLES]);
+            assert_eq!(main[1], [0.0; SAMPLES]);
+            assert_eq!(main[2], [0.0; SAMPLES]);
+            let aux_slices = buffers.aux_outputs[0].as_slice_immutable();
+            assert_eq!(aux_slices[0], [0.0; SAMPLES]);
+            assert_eq!(aux_slices[1], [0.0; SAMPLES]);
+            let mut starts: Vec<*const f32> = main
+                .iter()
+                .chain(aux_slices.iter())
+                .map(|channel| channel.as_ptr())
+                .collect();
+            starts.sort();
+            starts.dedup();
+            assert_eq!(starts.len(), 5, "no two channels share storage");
+            for channel in buffers.main_buffer.as_slice() {
+                channel.fill(5.0);
+            }
+            for channel in buffers.aux_outputs[0].as_slice() {
+                channel.fill(5.0);
+            }
+        }
+    }
+
+    // DELTON FORK DELTA: dfix-fork-1
+    #[test]
+    fn without_a_delivered_main_output_the_block_is_left_to_be_skipped() {
+        const SAMPLES: usize = 8;
+        const LAYOUT: AudioIOLayout = AudioIOLayout {
+            main_input_channels: None,
+            main_output_channels: Some(new_nonzero_u32(2)),
+            aux_input_ports: &[],
+            aux_output_ports: &[new_nonzero_u32(1)],
+            names: PortNames::const_default(),
+        };
+
+        let mut aux_storage = [vec![9.0f32; SAMPLES]];
+        let mut aux_pointers = [aux_storage[0].as_mut_ptr()];
+        let aux = ChannelPointers {
+            ptrs: NonNull::new(aux_pointers.as_mut_ptr()).unwrap(),
+            num_channels: 1,
+        };
+        let mut buffer_manager = BufferManager::for_audio_io_layout(SAMPLES, LAYOUT);
+        let buffers = unsafe {
+            buffer_manager.create_buffers(0, SAMPLES, |sources| {
+                sources.aux_output_channel_pointers[0] = Some(aux);
+            })
+        };
+        assert!(
+            buffers
+                .main_buffer
+                .as_slice_immutable()
+                .iter()
+                .all(|channel| channel.is_empty())
+        );
+        assert_eq!(
+            aux_storage[0], [0.0; SAMPLES],
+            "a delivered aux is silenced"
+        );
     }
 }
