@@ -264,6 +264,8 @@ macro_rules! nice_export_vst3 {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("ModuleEntry", false, || {
                     $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
+                    // DELTON FORK DELTA: dfix-fork-1
+                    $crate::wrapper::enter_module();
                     true
                 })
             }
@@ -273,8 +275,8 @@ macro_rules! nice_export_vst3 {
             pub extern "C" fn ModuleExit() -> bool {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("ModuleExit", false, || {
-                    // DELTON FORK DELTA
-                    $crate::wrapper::run_module_deinit_hooks();
+                    // DELTON FORK DELTA: dfix-fork-1: the hooks run when the last entry leaves
+                    $crate::wrapper::leave_module();
                     true
                 })
             }
@@ -287,6 +289,8 @@ macro_rules! nice_export_vst3 {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("bundleEntry", false, || {
                     $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
+                    // DELTON FORK DELTA: dfix-fork-1
+                    $crate::wrapper::enter_module();
                     true
                 })
             }
@@ -296,8 +300,8 @@ macro_rules! nice_export_vst3 {
             pub extern "C" fn bundleExit() -> bool {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("bundleExit", false, || {
-                    // DELTON FORK DELTA
-                    $crate::wrapper::run_module_deinit_hooks();
+                    // DELTON FORK DELTA: dfix-fork-1: the hooks run when the last entry leaves
+                    $crate::wrapper::leave_module();
                     true
                 })
             }
@@ -310,6 +314,8 @@ macro_rules! nice_export_vst3 {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("InitDll", false, || {
                     $({$crate::wrapper::setup_logger::<$plugin_ty>();})+
+                    // DELTON FORK DELTA: dfix-fork-1
+                    $crate::wrapper::enter_module();
                     true
                 })
             }
@@ -319,8 +325,8 @@ macro_rules! nice_export_vst3 {
             pub extern "system" fn ExitDll() -> bool {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("ExitDll", false, || {
-                    // DELTON FORK DELTA
-                    $crate::wrapper::run_module_deinit_hooks();
+                    // DELTON FORK DELTA: dfix-fork-1: the hooks run when the last entry leaves
+                    $crate::wrapper::leave_module();
                     true
                 })
             }

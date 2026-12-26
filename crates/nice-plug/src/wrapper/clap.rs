@@ -205,6 +205,8 @@ macro_rules! nice_export_clap {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("clap_plugin_entry.init", false, || {
                     $({setup_logger::<$plugin_ty>();})+
+                    // DELTON FORK DELTA: dfix-fork-1: counted only when `init` answers `true`
+                    $crate::wrapper::enter_module();
                     true
                 })
             }
@@ -213,7 +215,8 @@ macro_rules! nice_export_clap {
             pub extern "C" fn deinit() {
                 // DELTON FORK DELTA: hqk-2
                 $crate::wrapper::guard_entry("clap_plugin_entry.deinit", (), || {
-                    $crate::wrapper::run_module_deinit_hooks();
+                    // DELTON FORK DELTA: dfix-fork-1: the hooks run when the last entry leaves
+                    $crate::wrapper::leave_module();
                 })
             }
 
