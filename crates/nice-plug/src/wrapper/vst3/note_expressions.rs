@@ -9,7 +9,11 @@ type MidiChannel = u8;
 type NoteId = i32;
 
 /// The number of notes we'll keep track of for mapping note IDs to channel+note combinations.
-const NOTE_IDS_LEN: usize = 32;
+// DELTON FORK DELTA: nexp-2 (32 upstream: the held notes beyond them lost their expression)
+const NOTE_IDS_LEN: usize = 256;
+
+/// No note: VST3's "not available", which a note ID of the ring buffer never is.
+const NO_NOTE_ID: NoteId = -1;
 
 /// `kVolumeTypeID`
 pub const VOLUME_EXPRESSION_ID: u32 = 0;
@@ -64,9 +68,9 @@ pub const KNOWN_NOTE_EXPRESSIONS: [NoteExpressionInfo; 6] = [
 /// expressions are identified only with a note ID. To account for that, we'll keep track of the
 /// most recent note IDs we've encountered so we can later map those IDs back to a note and channel
 /// combination.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NoteExpressionController {
-    /// The last 32 note IDs we've seen. We'll do a linear search every time we receive a note
+    /// The last `NOTE_IDS_LEN` note IDs we've seen, each once. We'll do a linear search every time we receive a note
     /// expression value event to find the matching note and channel.
     note_ids: [(NoteId, MidiNote, MidiChannel); NOTE_IDS_LEN],
     /// The index in the `note_ids` ring buffer the next event should be inserted at, wraps back
@@ -88,12 +92,35 @@ pub struct NoteExpressionInfo {
     pub unit: &'static str,
 }
 
+impl Default for NoteExpressionController {
+    fn default() -> Self {
+        Self {
+            note_ids: [(NO_NOTE_ID, 0, 0); NOTE_IDS_LEN],
+            note_ids_idx: 0,
+        }
+    }
+}
+
 impl NoteExpressionController {
     /// Register the note ID from a note on event so it can later be retrieved when handling a note
     /// expression value event.
     pub fn register_note(&mut self, event: &NoteOnEvent) {
         let pitch = u8::try_from(event.pitch).unwrap_or(0);
         let channel = u8::try_from(event.channel).unwrap_or(0);
+
+        // DELTON FORK DELTA: nexp-2. A host may use an ID again, on another key: the new note
+        // takes the old one's place, or the search would keep finding the old key.
+        if event.noteId == NO_NOTE_ID {
+            return;
+        }
+        if let Some(known) = self
+            .note_ids
+            .iter_mut()
+            .find(|(note_id, _, _)| *note_id == event.noteId)
+        {
+            *known = (event.noteId, pitch, channel);
+            return;
+        }
 
         self.note_ids[self.note_ids_idx] = (event.noteId, pitch, channel);
         self.note_ids_idx = (self.note_ids_idx + 1) % NOTE_IDS_LEN;
@@ -107,6 +134,9 @@ impl NoteExpressionController {
         timing: u32,
         event: &NoteExpressionValueEvent,
     ) -> Option<NoteEvent<S>> {
+        if event.noteId == NO_NOTE_ID {
+            return None;
+        }
         // We're calling it a voice ID, VST3 (and CLAP) calls it a note ID
         let (note_id, key, channel) = *self
             .note_ids
@@ -147,19 +177,20 @@ impl NoteExpressionController {
                 key: Key::Number(key),
                 vibrato: event.value as f32,
             }),
-            EXPRESSION_EXPRESSION_ID => Some(NoteEvent::PolyBrightness {
-                timing,
-                voice_id: VoiceID::ID(note_id),
-                channel: Channel::Number(channel),
-                key: Key::Number(key),
-                brightness: event.value as f32,
-            }),
-            BRIGHTNESS_EXPRESSION_ID => Some(NoteEvent::PolyExpression {
+            // DELTON FORK DELTA: nexp-2 (upstream has these two swapped)
+            EXPRESSION_EXPRESSION_ID => Some(NoteEvent::PolyExpression {
                 timing,
                 voice_id: VoiceID::ID(note_id),
                 channel: Channel::Number(channel),
                 key: Key::Number(key),
                 expression: event.value as f32,
+            }),
+            BRIGHTNESS_EXPRESSION_ID => Some(NoteEvent::PolyBrightness {
+                timing,
+                voice_id: VoiceID::ID(note_id),
+                channel: Channel::Number(channel),
+                key: Key::Number(key),
+                brightness: event.value as f32,
             }),
             _ => None,
         }
@@ -204,6 +235,85 @@ impl NoteExpressionController {
                 value: *brightness as f64,
             }),
             _ => None,
+        }
+    }
+}
+
+// DELTON FORK DELTA: nexp-2
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(id: NoteId, pitch: i16) -> NoteOnEvent {
+        NoteOnEvent {
+            channel: 0,
+            pitch,
+            tuning: 0.0,
+            velocity: 1.0,
+            length: 0,
+            noteId: id,
+        }
+    }
+
+    fn expressed(
+        controller: &NoteExpressionController,
+        id: NoteId,
+        type_id: u32,
+    ) -> Option<NoteEvent<()>> {
+        let event = NoteExpressionValueEvent {
+            typeId: type_id,
+            noteId: id,
+            value: 0.75,
+        };
+        controller.translate_event(3, &event)
+    }
+
+    fn key_of(controller: &NoteExpressionController, id: NoteId) -> Option<Key> {
+        match expressed(controller, id, VIBRATO_EXPRESSION_ID)? {
+            NoteEvent::PolyVibrato { key, .. } => Some(key),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn expression_and_brightness_are_not_swapped() {
+        let mut controller = NoteExpressionController::default();
+        controller.register_note(&note(7, 60));
+        assert!(matches!(
+            expressed(&controller, 7, EXPRESSION_EXPRESSION_ID),
+            Some(NoteEvent::PolyExpression { timing: 3, expression, .. }) if expression == 0.75
+        ));
+        assert!(matches!(
+            expressed(&controller, 7, BRIGHTNESS_EXPRESSION_ID),
+            Some(NoteEvent::PolyBrightness { timing: 3, brightness, .. }) if brightness == 0.75
+        ));
+    }
+
+    #[test]
+    fn an_id_used_again_means_its_newest_note() {
+        let mut controller = NoteExpressionController::default();
+        controller.register_note(&note(0, 60));
+        controller.register_note(&note(0, 72));
+        assert_eq!(key_of(&controller, 0), Some(Key::Number(72)));
+    }
+
+    #[test]
+    fn an_unknown_or_missing_id_means_no_note() {
+        let mut controller = NoteExpressionController::default();
+        assert_eq!(key_of(&controller, 0), None);
+        controller.register_note(&note(-1, 60));
+        assert_eq!(key_of(&controller, -1), None);
+    }
+
+    #[test]
+    fn two_hundred_held_notes_all_keep_their_expression() {
+        let mut controller = NoteExpressionController::default();
+        for id in 0..200 {
+            controller.register_note(&note(id, (id % 128) as i16));
+        }
+        for id in 0..200 {
+            let key = Key::Number((id % 128) as u8);
+            assert_eq!(key_of(&controller, id), Some(key), "{id}");
         }
     }
 }
