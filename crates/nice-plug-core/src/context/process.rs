@@ -66,6 +66,23 @@ pub trait ProcessContext<P: Plugin> {
         &[]
     }
 
+    /// The host's modulation of whole parameters for this process call, as points sorted by
+    /// `timing` (stable, as [`param_automation()`][Self::param_automation], and with the same
+    /// capacity, rebasing and conditions). Modulation of one voice (an event with a note id, key or
+    /// channel) is not in it. Empty in every wrapper but CLAP.
+    // DELTON FORK DELTA: hmod-1
+    fn param_modulation(&self) -> &[ParamModulationPoint] {
+        &[]
+    }
+
+    /// Whether this process call had more modulation points than
+    /// [`Plugin::RAW_PARAM_AUTOMATION_CAPACITY`]; the excess was dropped (the parameters
+    /// themselves were still modulated).
+    // DELTON FORK DELTA: hmod-1
+    fn param_modulation_overflowed(&self) -> bool {
+        false
+    }
+
     /// Whether this process call had more points than
     /// [`Plugin::RAW_PARAM_AUTOMATION_CAPACITY`]; the excess was dropped (the parameters
     /// themselves were still updated).
@@ -178,6 +195,23 @@ pub trait ProcessContext<P: Plugin> {
     //       change to a queue (or directly to the VST3 plugin's parameter output queues) instead of
     //       using main thread host automation (and all the locks involved there).
     // fn set_parameter<P: Param>(&self, param: &P, value: P::Plain);
+}
+
+/// One change of the host's modulation offset of a whole parameter within the current process call.
+/// See [`ProcessContext::param_modulation()`]. The offset replaces the one before it, and 0 ends it.
+// DELTON FORK DELTA: hmod-1
+#[derive(Debug, Clone, Copy)]
+pub struct ParamModulationPoint {
+    /// Relative to the buffer of this process call.
+    pub timing: u32,
+    pub param: ParamPtr,
+    /// The offset from here on, normalized as
+    /// [`ParamAutomationPoint::normalized_value`] is. Not clamped.
+    pub normalized_offset: f32,
+    /// The offset in force up to this point.
+    pub previous_normalized_offset: f32,
+    /// The parameter's unmodulated normalized value when the host sent this event.
+    pub normalized_value: f32,
 }
 
 /// One host parameter automation point within the current process call.

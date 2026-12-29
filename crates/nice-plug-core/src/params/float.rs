@@ -118,6 +118,12 @@ impl Param for FloatParam {
         self.unmodulated_value.load(Ordering::Relaxed)
     }
 
+    // DELTON FORK DELTA: hmod-1
+    #[inline]
+    fn modulation_offset(&self) -> f32 {
+        self.modulation_offset.load(Ordering::Relaxed)
+    }
+
     #[inline]
     fn unmodulated_normalized_value(&self) -> f32 {
         self.unmodulated_normalized_value.load(Ordering::Relaxed)
@@ -210,14 +216,19 @@ impl InternalParamMut for FloatParam {
         // multiple times. This can be problematic when they're used to trigger expensive
         // computations when a parameter changes.
         let old_value = self.value.swap(value, Ordering::Relaxed);
-        if value != old_value {
+        // DELTON FORK DELTA: hmod-1: the unmodulated value can move while a clamped sum stands
+        // still; it is kept all the same, so that the sum follows it back.
+        let old_unmodulated = self
+            .unmodulated_value
+            .swap(unmodulated_value, Ordering::Relaxed);
+        if value != old_value || unmodulated_value != old_unmodulated {
             self.normalized_value
                 .store(normalized_value, Ordering::Relaxed);
-            self.unmodulated_value
-                .store(unmodulated_value, Ordering::Relaxed);
             self.unmodulated_normalized_value
                 .store(unmodulated_normalized_value, Ordering::Relaxed);
-            if let Some(f) = &self.value_changed {
+            if value != old_value
+                && let Some(f) = &self.value_changed
+            {
                 f(value);
             }
 

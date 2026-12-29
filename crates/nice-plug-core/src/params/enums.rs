@@ -160,6 +160,12 @@ impl<T: Enum + PartialEq> Param for EnumParam<T> {
         T::from_index(self.inner.unmodulated_plain_value() as usize)
     }
 
+    // DELTON FORK DELTA: hmod-1
+    #[inline]
+    fn modulation_offset(&self) -> f32 {
+        self.inner.modulation_offset()
+    }
+
     #[inline]
     fn unmodulated_normalized_value(&self) -> f32 {
         self.inner.unmodulated_normalized_value()
@@ -246,6 +252,12 @@ impl Param for EnumParamInner {
     #[inline]
     fn unmodulated_plain_value(&self) -> Self::Plain {
         self.inner.unmodulated_plain_value()
+    }
+
+    // DELTON FORK DELTA: hmod-1
+    #[inline]
+    fn modulation_offset(&self) -> f32 {
+        self.inner.modulation_offset()
     }
 
     #[inline]

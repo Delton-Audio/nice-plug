@@ -27,6 +27,8 @@ struct Call {
     notes: Vec<u32>,
     gain: f32,
     raw: Vec<u32>,
+    // DELTON FORK DELTA: hmod-1
+    mods: Vec<(u32, f32)>,
     tempo: f64,
     pos_beats: f64,
     pos_seconds: f64,
@@ -108,6 +110,12 @@ impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
             .param_automation()
             .iter()
             .map(|p| p.timing)
+            .collect();
+        // DELTON FORK DELTA: hmod-1
+        call.mods = context
+            .param_modulation()
+            .iter()
+            .map(|p| (p.timing, p.normalized_offset))
             .collect();
         let transport = context.transport();
         call.tempo = transport.tempo.unwrap_or(-1.0);
@@ -195,6 +203,8 @@ enum Event {
     Gain(u32, f64),
     /// A transport event: time, beats, seconds, tempo, whether it plays.
     Transport(u32, f64, f64, f64, bool),
+    /// DELTON FORK DELTA: hmod-1: a modulation of the gain: time, amount, note id, channel, key.
+    GainMod(u32, f64, i32, i16, i16),
 }
 
 struct Block {
@@ -278,6 +288,8 @@ enum Stored {
     Note(clap_sys::events::clap_event_note),
     Value(clap_sys::events::clap_event_param_value),
     Transport(clap_sys::events::clap_event_transport),
+    // DELTON FORK DELTA: hmod-1
+    Mod(clap_sys::events::clap_event_param_mod),
 }
 
 unsafe extern "C" fn events_size(list: *const clap_sys::events::clap_input_events) -> u32 {
@@ -292,6 +304,7 @@ unsafe extern "C" fn events_get(
         Stored::Note(e) => &e.header,
         Stored::Value(e) => &e.header,
         Stored::Transport(e) => &e.header,
+        Stored::Mod(e) => &e.header,
     }
 }
 
@@ -398,6 +411,24 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
                         transport.flags &= !CLAP_TRANSPORT_IS_PLAYING;
                     }
                     Stored::Transport(transport)
+                }
+                Event::GainMod(time, amount, note_id, channel, key) => {
+                    Stored::Mod(clap_event_param_mod {
+                        header: clap_event_header {
+                            size: size_of::<clap_event_param_mod>() as u32,
+                            time,
+                            space_id: CLAP_CORE_EVENT_SPACE_ID,
+                            type_: CLAP_EVENT_PARAM_MOD,
+                            flags: 0,
+                        },
+                        param_id: info.id,
+                        cookie: ptr::null_mut(),
+                        note_id,
+                        port_index: -1,
+                        channel,
+                        key,
+                        amount,
+                    })
                 }
             })
             .collect();
@@ -574,6 +605,25 @@ fn events() -> Vec<Event> {
         Event::Note(140),
         Event::Gain(145, 0.75),
     ]
+}
+
+// DELTON FORK DELTA: hmod-1
+#[test]
+fn clap_a_modulation_of_one_voice_leaves_the_parameter() {
+    for (note_id, channel, key) in [(5, -1, -1), (-1, 0, -1), (-1, -1, 60)] {
+        let events = vec![Event::GainMod(10, 0.25, note_id, channel, key)];
+        let (calls, _) = run_clap(false, &Block::of(events));
+        assert!(calls.len() > 1);
+        for call in &calls {
+            assert_eq!(call.gain, DEFAULT_GAIN, "{note_id} {channel} {key}");
+            assert_eq!(call.mods, [], "{note_id} {channel} {key}");
+        }
+    }
+    // The same event for the whole parameter does reach it.
+    let events = vec![Event::GainMod(10, 0.25, -1, -1, -1)];
+    let (calls, _) = run_clap(false, &Block::of(events));
+    assert_eq!(calls[0].mods, [(10, 0.25)]);
+    assert_eq!(calls.last().unwrap().gain, DEFAULT_GAIN + 0.25);
 }
 
 #[test]

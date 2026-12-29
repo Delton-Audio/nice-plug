@@ -10,7 +10,8 @@ use nice_plug_core::context::PluginApi;
 use nice_plug_core::context::activate::ActivateContext;
 // DELTON FORK DELTA
 use nice_plug_core::context::process::{
-    AudioWorkgroup, ParamAutomationPoint, ProcessContext, SendEventError, Transport,
+    AudioWorkgroup, ParamAutomationPoint, ParamModulationPoint, ProcessContext, SendEventError,
+    Transport,
 };
 use nice_plug_core::context::remote_controls::{
     RemoteControlsContext, RemoteControlsPage, RemoteControlsSection,
@@ -58,6 +59,8 @@ pub(crate) struct WrapperProcessContext<'a, P: ClapPlugin> {
     pub(super) input_events_guard: AtomicRefMut<'a, VecDeque<PluginNoteEvent<P>>>,
     // DELTON FORK DELTA
     pub(super) raw_automation_guard: AtomicRef<'a, RawAutomation>,
+    // DELTON FORK DELTA: hmod-1
+    pub(super) raw_modulation_guard: AtomicRef<'a, RawAutomation<ParamModulationPoint>>,
     //pub(super) output_events_guard: AtomicRefMut<'a, VecDeque<PluginNoteEvent<P>>>,
     pub(super) transport: Transport,
     // used to clamp out of bounds events to the buffer's length.
@@ -118,6 +121,16 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
     // DELTON FORK DELTA
     fn param_automation(&self) -> &[ParamAutomationPoint] {
         self.raw_automation_guard.points()
+    }
+
+    // DELTON FORK DELTA: hmod-1
+    fn param_modulation(&self) -> &[ParamModulationPoint] {
+        self.raw_modulation_guard.points()
+    }
+
+    // DELTON FORK DELTA: hmod-1
+    fn param_modulation_overflowed(&self) -> bool {
+        self.raw_modulation_guard.overflowed()
     }
 
     // DELTON FORK DELTA

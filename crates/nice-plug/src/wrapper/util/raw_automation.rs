@@ -1,15 +1,45 @@
 // DELTON FORK DELTA: storage for raw parameter automation.
-use nice_plug_core::context::process::ParamAutomationPoint;
+use nice_plug_core::context::process::{ParamAutomationPoint, ParamModulationPoint};
+
+/// A point of one of the two lists: it has a time within the block.
+// DELTON FORK DELTA: hmod-1
+pub(crate) trait TimedPoint: Copy {
+    fn timing(&self) -> u32;
+    #[cfg_attr(not(feature = "vst3"), allow(dead_code))]
+    fn at(self, timing: u32) -> Self;
+}
+
+// DELTON FORK DELTA: hmod-1
+impl TimedPoint for ParamAutomationPoint {
+    fn timing(&self) -> u32 {
+        self.timing
+    }
+
+    fn at(self, timing: u32) -> Self {
+        Self { timing, ..self }
+    }
+}
+
+// DELTON FORK DELTA: hmod-1
+impl TimedPoint for ParamModulationPoint {
+    fn timing(&self) -> u32 {
+        self.timing
+    }
+
+    fn at(self, timing: u32) -> Self {
+        Self { timing, ..self }
+    }
+}
 
 // DELTON FORK DELTA
-pub(crate) struct RawAutomation {
-    points: Vec<ParamAutomationPoint>,
+pub(crate) struct RawAutomation<T = ParamAutomationPoint> {
+    points: Vec<T>,
     capacity: usize,
     overflowed: bool,
 }
 
 // DELTON FORK DELTA
-impl RawAutomation {
+impl<T: TimedPoint> RawAutomation<T> {
     /// Preallocates `capacity` points. `capacity` 0 is valid (flag off: nothing is stored).
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -28,7 +58,7 @@ impl RawAutomation {
 
     /// Appends if there is room, else sets the overflow flag and drops the point. Never grows.
     // DELTON FORK DELTA
-    pub fn push(&mut self, point: ParamAutomationPoint) {
+    pub fn push(&mut self, point: T) {
         if self.points.len() < self.capacity {
             self.points.push(point);
         } else {
@@ -49,7 +79,7 @@ impl RawAutomation {
     pub fn sort_by_timing(&mut self) {
         for i in 1..self.points.len() {
             let mut j = i;
-            while j > 0 && self.points[j - 1].timing > self.points[j].timing {
+            while j > 0 && self.points[j - 1].timing() > self.points[j].timing() {
                 self.points.swap(j - 1, j);
                 j -= 1;
             }
@@ -57,7 +87,7 @@ impl RawAutomation {
     }
 
     // DELTON FORK DELTA
-    pub fn points(&self) -> &[ParamAutomationPoint] {
+    pub fn points(&self) -> &[T] {
         &self.points
     }
 
@@ -71,17 +101,18 @@ impl RawAutomation {
     // DELTON FORK DELTA
     // Only the VST3 wrapper splits from a list it read up front; CLAP re-collects per split.
     #[cfg_attr(not(feature = "vst3"), allow(dead_code))]
-    pub fn fill_rebased_window(&mut self, source: &RawAutomation, start: u32, end: u32) {
+    pub fn fill_rebased_window(&mut self, source: &Self, start: u32, end: u32) {
         self.clear();
         self.overflowed = source.overflowed();
-        for point in source.points().iter().filter(|point| point.timing >= start) {
-            if point.timing >= end {
+        for point in source
+            .points()
+            .iter()
+            .filter(|point| point.timing() >= start)
+        {
+            if point.timing() >= end {
                 break;
             }
-            self.push(ParamAutomationPoint {
-                timing: point.timing - start,
-                ..*point
-            });
+            self.push(point.at(point.timing() - start));
         }
     }
 }
@@ -262,5 +293,102 @@ mod tests {
         assert_eq!(clap_value_to_normalized(2.0, Some(4)), 0.5);
         assert_eq!(clap_value_to_normalized(0.25, None), 0.25);
         assert_eq!(clap_value_to_normalized(4.0, Some(4)), 1.0);
+    }
+}
+
+// DELTON FORK DELTA: hmod-1
+#[cfg(test)]
+mod modulation_tests {
+    use super::*;
+    use nice_plug_core::params::InternalParamMut;
+    use nice_plug_core::params::range::{FloatRange, IntRange};
+    use nice_plug_core::params::{BoolParam, FloatParam, IntParam, Param};
+
+    fn float() -> FloatParam {
+        FloatParam::new("a", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 })
+    }
+
+    fn point(param: &FloatParam, timing: u32, offset: f32) -> ParamModulationPoint {
+        ParamModulationPoint {
+            timing,
+            param: param.as_ptr(),
+            normalized_offset: offset,
+            previous_normalized_offset: 0.0,
+            normalized_value: 0.5,
+        }
+    }
+
+    #[test]
+    fn the_modulation_list_is_bounded_sorted_and_rebased() {
+        let param = float();
+        let mut source = RawAutomation::<ParamModulationPoint>::new(3);
+        for (timing, offset) in [(20, 0.1), (10, 0.2), (30, 0.3), (40, 0.4)] {
+            source.push(point(&param, timing, offset));
+        }
+        assert!(source.overflowed());
+        source.sort_by_timing();
+        let mut piece = RawAutomation::<ParamModulationPoint>::new(3);
+        piece.fill_rebased_window(&source, 20, 40);
+        let points: Vec<_> = piece
+            .points()
+            .iter()
+            .map(|p| (p.timing, p.normalized_offset))
+            .collect();
+        assert_eq!(points, [(0, 0.1), (10, 0.3)]);
+    }
+
+    #[test]
+    fn a_value_change_keeps_the_offset() {
+        let param = float();
+        unsafe {
+            param._internal_modulate_value(0.25);
+            param._internal_set_normalized_value(0.25);
+        }
+        assert_eq!(param.modulation_offset(), 0.25);
+        assert_eq!(param.unmodulated_normalized_value(), 0.25);
+        assert_eq!(param.modulated_normalized_value(), 0.5);
+    }
+
+    #[test]
+    fn a_value_change_under_a_clamped_sum_is_kept() {
+        let param = float();
+        unsafe {
+            param._internal_modulate_value(0.75);
+            assert!(param._internal_set_normalized_value(0.75));
+        }
+        // The sum stands at 1 while the value moves from 0.5 to 0.75.
+        assert_eq!(param.modulated_normalized_value(), 1.0);
+        assert_eq!(param.unmodulated_normalized_value(), 0.75);
+        assert_eq!(param.modulation_offset(), 0.75);
+        unsafe { param._internal_set_normalized_value(0.0) };
+        assert_eq!(param.modulated_normalized_value(), 0.75);
+    }
+
+    #[test]
+    fn integers_and_bools_keep_a_value_under_a_clamped_sum() {
+        let int = IntParam::new("i", 2, IntRange::Linear { min: 0, max: 4 });
+        let boolean = BoolParam::new("b", false);
+        unsafe {
+            int._internal_modulate_value(1.0);
+            assert!(int._internal_set_normalized_value(0.25));
+            boolean._internal_modulate_value(1.0);
+            assert!(boolean._internal_set_normalized_value(1.0));
+        }
+        assert_eq!(
+            (int.unmodulated_plain_value(), int.modulated_plain_value()),
+            (1, 4)
+        );
+        assert!(boolean.unmodulated_plain_value() && boolean.modulated_plain_value());
+    }
+
+    #[test]
+    fn an_offset_of_zero_ends_the_modulation() {
+        let param = float();
+        unsafe {
+            param._internal_modulate_value(0.25);
+            param._internal_modulate_value(0.0);
+        }
+        assert_eq!(param.modulated_normalized_value(), 0.5);
+        assert_eq!(param.modulation_offset(), 0.0);
     }
 }

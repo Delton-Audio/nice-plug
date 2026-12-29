@@ -74,7 +74,7 @@ use nice_plug_core::audio_setup::{AudioIOLayout, AuxiliaryBuffers, BufferConfig,
 #[cfg(feature = "editor")]
 use nice_plug_core::context::gui::GuiContext;
 // DELTON FORK DELTA
-use nice_plug_core::context::process::{ParamAutomationPoint, Transport};
+use nice_plug_core::context::process::{ParamAutomationPoint, ParamModulationPoint, Transport};
 #[cfg(feature = "editor")]
 use nice_plug_core::editor::{Editor, OffscreenEditor, SpawnedEditor};
 // DELTON FORK DELTA: fpass-host
@@ -230,6 +230,8 @@ pub struct Wrapper<P: ClapPlugin> {
     input_events: AtomicRefCell<VecDeque<PluginNoteEvent<P>>>,
     // DELTON FORK DELTA
     raw_automation: AtomicRefCell<RawAutomation>,
+    // DELTON FORK DELTA: hmod-1
+    raw_modulation: AtomicRefCell<RawAutomation<ParamModulationPoint>>,
     /// The last process status returned by the plugin. This is used for tail handling.
     last_process_status: AtomicCell<ProcessStatus>,
     /// Whether the latency has changed since the last call to `activate`. When this is set,
@@ -852,6 +854,12 @@ impl<P: ClapPlugin> Wrapper<P> {
             } else {
                 0
             })),
+            // DELTON FORK DELTA: hmod-1
+            raw_modulation: AtomicRefCell::new(RawAutomation::new(if P::RAW_PARAM_AUTOMATION {
+                P::RAW_PARAM_AUTOMATION_CAPACITY
+            } else {
+                0
+            })),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
             latency_changed: AtomicBool::new(false),
             current_latency: AtomicU32::new(0),
@@ -1165,6 +1173,8 @@ impl<P: ClapPlugin> Wrapper<P> {
             input_events_guard: self.input_events.borrow_mut(),
             // DELTON FORK DELTA
             raw_automation_guard: self.raw_automation.borrow(),
+            // DELTON FORK DELTA: hmod-1
+            raw_modulation_guard: self.raw_modulation.borrow(),
             transport,
             total_buffer_len: total_buffer_len as u32,
             current_sample_idx: current_sample_idx as u32,
@@ -1286,6 +1296,20 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
     }
 
+    /// Empties both raw lists.
+    // DELTON FORK DELTA: hmod-1
+    fn clear_raw_points(&self) {
+        self.raw_automation.borrow_mut().clear();
+        self.raw_modulation.borrow_mut().clear();
+    }
+
+    /// Sorts both raw lists by time.
+    // DELTON FORK DELTA: hmod-1
+    fn sort_raw_points(&self) {
+        self.raw_automation.borrow_mut().sort_by_timing();
+        self.raw_modulation.borrow_mut().sort_by_timing();
+    }
+
     /// Handle all incoming events from an event queue. This will clear `self.input_events` first.
     ///
     /// # Safety
@@ -1302,7 +1326,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         input_events.clear();
         // DELTON FORK DELTA
         if P::RAW_PARAM_AUTOMATION {
-            self.raw_automation.borrow_mut().clear();
+            self.clear_raw_points();
         }
 
         unsafe {
@@ -1320,7 +1344,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
         // DELTON FORK DELTA
         if P::RAW_PARAM_AUTOMATION {
-            self.raw_automation.borrow_mut().sort_by_timing();
+            self.sort_raw_points();
         }
     }
 
@@ -1351,7 +1375,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         input_events.clear();
         // DELTON FORK DELTA
         if P::RAW_PARAM_AUTOMATION {
-            self.raw_automation.borrow_mut().clear();
+            self.clear_raw_points();
         }
 
         let num_events = unsafe {
@@ -1361,7 +1385,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         if resume_from_event_idx as u32 >= num_events {
             // DELTON FORK DELTA
             if P::RAW_PARAM_AUTOMATION {
-                self.raw_automation.borrow_mut().sort_by_timing();
+                self.sort_raw_points();
             }
             return None;
         }
@@ -1378,7 +1402,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                 if (*event).time > current_sample_idx as u32 && stop_predicate(event) {
                     // DELTON FORK DELTA
                     if P::RAW_PARAM_AUTOMATION {
-                        self.raw_automation.borrow_mut().sort_by_timing();
+                        self.sort_raw_points();
                     }
                     return Some(((*event).time as usize, event_idx as usize));
                 }
@@ -1395,7 +1419,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         // DELTON FORK DELTA
         if P::RAW_PARAM_AUTOMATION {
-            self.raw_automation.borrow_mut().sort_by_timing();
+            self.sort_raw_points();
         }
         None
     }
@@ -1625,6 +1649,34 @@ impl<P: ClapPlugin> Wrapper<P> {
                             "Polyphonic modulation sent for a parameter without a poly modulation \
                              ID"
                         ),
+                    }
+                }
+
+                // DELTON FORK DELTA: hmod-1: a plugin that reads the modulation points hears only
+                // the whole parameter's. An event for one voice is not applied to the parameter
+                // there, or its next block would start with it.
+                if P::RAW_PARAM_AUTOMATION {
+                    if event.note_id >= 0 || event.key >= 0 || event.channel >= 0 {
+                        return;
+                    }
+                    if let Some(&ptr) = self.param_by_hash.get(&event.param_id)
+                        && event.amount.is_finite()
+                    {
+                        // SAFETY: the pointer belongs to the plugin's `Params`, which the wrapper
+                        // keeps alive.
+                        let point = unsafe {
+                            ParamModulationPoint {
+                                timing,
+                                param: ptr,
+                                normalized_offset: clap_value_to_normalized(
+                                    event.amount,
+                                    ptr.step_count(),
+                                ),
+                                previous_normalized_offset: ptr.modulation_offset(),
+                                normalized_value: ptr.unmodulated_normalized_value(),
+                            }
+                        };
+                        self.raw_modulation.borrow_mut().push(point);
                     }
                 }
 
@@ -2524,7 +2576,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             }
                         // DELTON FORK DELTA: a null event queue must not expose the previous call's points.
                         } else if P::RAW_PARAM_AUTOMATION {
-                            wrapper.raw_automation.borrow_mut().clear();
+                            wrapper.clear_raw_points();
                         }
 
                         // After processing the events we now know where/if the block should be split, and
@@ -3905,7 +3957,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             match wrapper.param_by_hash.get(&param_id) {
                 Some(param_ptr) => {
                     unsafe {
-                        *value = param_ptr.modulated_normalized_value() as f64
+                        // DELTON FORK DELTA: hmod-1: the value without the host's own
+                        // modulation, which CLAP says is not the parameter's value.
+                        *value = param_ptr.unmodulated_normalized_value() as f64
                             * param_ptr.step_count().unwrap_or(1) as f64;
                     }
 

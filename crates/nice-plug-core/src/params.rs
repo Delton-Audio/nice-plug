@@ -148,6 +148,13 @@ pub trait Param: Display + Debug + sealed::Sealed {
     /// Studio use modulation.
     fn unmodulated_normalized_value(&self) -> f32;
 
+    /// The host's monophonic modulation offset in force, normalized (`-1..=1`), 0 with none.
+    /// Not the difference of the modulated and unmodulated values, which is smaller where the sum
+    /// is clamped. Kept across value changes, state loads, resets and deactivation: only the host
+    /// ends it, with an offset of 0.
+    // DELTON FORK DELTA: hmod-1
+    fn modulation_offset(&self) -> f32;
+
     /// Get the unnormalized default value for this parameter.
     fn default_plain_value(&self) -> Self::Plain;
 
