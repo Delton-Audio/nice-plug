@@ -64,7 +64,13 @@ impl VoiceID {
     /// Compute a voice ID if the host didn't provide one. Polyphonic modulation will not work in
     /// this case, but playing notes will.
     pub fn id_or_fallback(&self, key: Key, channel: Channel) -> i32 {
-        key.number().unwrap_or(0) as i32 | ((channel.number().unwrap_or(0) as i32) << 16)
+        // DELTON FORK DELTA: mout-1, the id the note has is the one that is sent
+        match self.id() {
+            Some(id) => id,
+            None => {
+                key.number().unwrap_or(0) as i32 | ((channel.number().unwrap_or(0) as i32) << 16)
+            }
+        }
     }
 }
 

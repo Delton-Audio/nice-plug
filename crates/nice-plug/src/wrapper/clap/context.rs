@@ -185,10 +185,11 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
         event: PluginNoteEvent<P>,
     ) -> Result<(), (PluginNoteEvent<P>, SendEventError)> {
         use clap_sys::events::{
-            CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI_SYSEX, CLAP_EVENT_NOTE_END,
-            CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
-            CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_EXPRESSION,
-            CLAP_NOTE_EXPRESSION_PAN, CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING,
+            CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI_SYSEX,
+            CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_END, CLAP_EVENT_NOTE_EXPRESSION,
+            CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_NOTE_EXPRESSION_BRIGHTNESS,
+            CLAP_NOTE_EXPRESSION_EXPRESSION, CLAP_NOTE_EXPRESSION_PAN,
+            CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING,
             CLAP_NOTE_EXPRESSION_VIBRATO, CLAP_NOTE_EXPRESSION_VOLUME, clap_event_header,
             clap_event_midi, clap_event_midi_sysex, clap_event_note, clap_event_note_expression,
         };
@@ -263,6 +264,32 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
                     channel: channel_to_i16(*channel),
                     key: key_to_i16(*key),
                     velocity: *velocity as f64,
+                };
+
+                unsafe {
+                    clap_call! { self.host_out_events=>try_push(self.host_out_events, &event.header) }
+                }
+            }
+            // DELTON FORK DELTA: mout-1, a plugin can send a choke
+            NoteEvent::Choke {
+                timing: _,
+                voice_id,
+                channel,
+                key,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_CHOKE,
+                        flags: 0,
+                    },
+                    note_id: voice_to_i32(*voice_id),
+                    port_index: 0,
+                    channel: channel_to_i16(*channel),
+                    key: key_to_i16(*key),
+                    velocity: 0.0,
                 };
 
                 unsafe {
