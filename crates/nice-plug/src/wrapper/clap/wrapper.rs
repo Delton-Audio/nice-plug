@@ -74,7 +74,9 @@ use nice_plug_core::audio_setup::{AudioIOLayout, AuxiliaryBuffers, BufferConfig,
 #[cfg(feature = "editor")]
 use nice_plug_core::context::gui::GuiContext;
 // DELTON FORK DELTA
-use nice_plug_core::context::process::{ParamAutomationPoint, ParamModulationPoint, Transport};
+use nice_plug_core::context::process::{
+    ParamAutomationPoint, ParamModulationPoint, Transport, VoiceModulationPoint,
+};
 #[cfg(feature = "editor")]
 use nice_plug_core::editor::{Editor, OffscreenEditor, SpawnedEditor};
 // DELTON FORK DELTA: fpass-host
@@ -232,6 +234,8 @@ pub struct Wrapper<P: ClapPlugin> {
     raw_automation: AtomicRefCell<RawAutomation>,
     // DELTON FORK DELTA: hmod-1
     raw_modulation: AtomicRefCell<RawAutomation<ParamModulationPoint>>,
+    // DELTON FORK DELTA: hmod-2
+    raw_voice_modulation: AtomicRefCell<RawAutomation<VoiceModulationPoint>>,
     /// The last process status returned by the plugin. This is used for tail handling.
     last_process_status: AtomicCell<ProcessStatus>,
     /// Whether the latency has changed since the last call to `activate`. When this is set,
@@ -860,6 +864,14 @@ impl<P: ClapPlugin> Wrapper<P> {
             } else {
                 0
             })),
+            // DELTON FORK DELTA: hmod-2
+            raw_voice_modulation: AtomicRefCell::new(RawAutomation::new(
+                if P::RAW_PARAM_AUTOMATION {
+                    P::RAW_PARAM_AUTOMATION_CAPACITY
+                } else {
+                    0
+                },
+            )),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
             latency_changed: AtomicBool::new(false),
             current_latency: AtomicU32::new(0),
@@ -1175,6 +1187,8 @@ impl<P: ClapPlugin> Wrapper<P> {
             raw_automation_guard: self.raw_automation.borrow(),
             // DELTON FORK DELTA: hmod-1
             raw_modulation_guard: self.raw_modulation.borrow(),
+            // DELTON FORK DELTA: hmod-2
+            raw_voice_modulation_guard: self.raw_voice_modulation.borrow(),
             transport,
             total_buffer_len: total_buffer_len as u32,
             current_sample_idx: current_sample_idx as u32,
@@ -1296,18 +1310,20 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
     }
 
-    /// Empties both raw lists.
+    /// Empties the raw lists.
     // DELTON FORK DELTA: hmod-1
     fn clear_raw_points(&self) {
         self.raw_automation.borrow_mut().clear();
         self.raw_modulation.borrow_mut().clear();
+        self.raw_voice_modulation.borrow_mut().clear();
     }
 
-    /// Sorts both raw lists by time.
+    /// Sorts the raw lists by time.
     // DELTON FORK DELTA: hmod-1
     fn sort_raw_points(&self) {
         self.raw_automation.borrow_mut().sort_by_timing();
         self.raw_modulation.borrow_mut().sort_by_timing();
+        self.raw_voice_modulation.borrow_mut().sort_by_timing();
     }
 
     /// Handle all incoming events from an event queue. This will clear `self.input_events` first.
@@ -1620,6 +1636,43 @@ impl<P: ClapPlugin> Wrapper<P> {
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD) => {
                 let event = unsafe { &*(event as *const clap_event_param_mod) };
+                let for_voices = event.note_id >= 0 || event.key >= 0 || event.channel >= 0;
+
+                // DELTON FORK DELTA: hmod-2: a plugin that reads the modulation points gets an
+                // event for single voices as one of its own, for a parameter that offers it. It is
+                // not applied to the parameter, or its next block would start with it.
+                if P::RAW_PARAM_AUTOMATION && for_voices {
+                    if self.poly_mod_ids_by_hash.contains_key(&event.param_id)
+                        && let Some(&ptr) = self.param_by_hash.get(&event.param_id)
+                        && event.amount.is_finite()
+                    {
+                        // SAFETY: the pointer belongs to the plugin's `Params`, which the wrapper
+                        // keeps alive.
+                        let step_count = unsafe { ptr.step_count() };
+                        self.raw_voice_modulation
+                            .borrow_mut()
+                            .push(VoiceModulationPoint {
+                                timing,
+                                param: ptr,
+                                note_id: event.note_id.max(-1),
+                                channel: if (0..=15).contains(&event.channel) {
+                                    event.channel
+                                } else {
+                                    -1
+                                },
+                                key: if (0..=127).contains(&event.key) {
+                                    event.key
+                                } else {
+                                    -1
+                                },
+                                normalized_offset: clap_value_to_normalized(
+                                    event.amount,
+                                    step_count,
+                                ),
+                            });
+                    }
+                    return;
+                }
 
                 if event.note_id != -1 && P::MIDI_INPUT >= MidiConfig::Basic {
                     match self.poly_mod_ids_by_hash.get(&event.param_id) {
@@ -1652,13 +1705,8 @@ impl<P: ClapPlugin> Wrapper<P> {
                     }
                 }
 
-                // DELTON FORK DELTA: hmod-1: a plugin that reads the modulation points hears only
-                // the whole parameter's. An event for one voice is not applied to the parameter
-                // there, or its next block would start with it.
+                // DELTON FORK DELTA: hmod-1
                 if P::RAW_PARAM_AUTOMATION {
-                    if event.note_id >= 0 || event.key >= 0 || event.channel >= 0 {
-                        return;
-                    }
                     if let Some(&ptr) = self.param_by_hash.get(&event.param_id)
                         && event.amount.is_finite()
                     {
@@ -2543,7 +2591,13 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                                                     // The buffer should not be split on polyphonic modulation
                                                     // as those events will be converted to note events
-                                                    !(next_event.note_id >= 0
+                                                    // DELTON FORK DELTA: hmod-2: nor for
+                                                    // those that become voice modulation points
+                                                    let for_voices = next_event.note_id >= 0
+                                                        || (P::RAW_PARAM_AUTOMATION
+                                                            && (next_event.key >= 0
+                                                                || next_event.channel >= 0));
+                                                    !(for_voices
                                                         && wrapper
                                                             .poly_mod_ids_by_hash
                                                             .contains_key(&next_event.param_id))

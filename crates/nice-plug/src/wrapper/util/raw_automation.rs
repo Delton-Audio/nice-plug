@@ -1,5 +1,7 @@
 // DELTON FORK DELTA: storage for raw parameter automation.
-use nice_plug_core::context::process::{ParamAutomationPoint, ParamModulationPoint};
+use nice_plug_core::context::process::{
+    ParamAutomationPoint, ParamModulationPoint, VoiceModulationPoint,
+};
 
 /// A point of one of the two lists: it has a time within the block.
 // DELTON FORK DELTA: hmod-1
@@ -22,6 +24,17 @@ impl TimedPoint for ParamAutomationPoint {
 
 // DELTON FORK DELTA: hmod-1
 impl TimedPoint for ParamModulationPoint {
+    fn timing(&self) -> u32 {
+        self.timing
+    }
+
+    fn at(self, timing: u32) -> Self {
+        Self { timing, ..self }
+    }
+}
+
+// DELTON FORK DELTA: hmod-2
+impl TimedPoint for VoiceModulationPoint {
     fn timing(&self) -> u32 {
         self.timing
     }

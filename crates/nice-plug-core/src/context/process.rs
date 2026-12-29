@@ -69,7 +69,8 @@ pub trait ProcessContext<P: Plugin> {
     /// The host's modulation of whole parameters for this process call, as points sorted by
     /// `timing` (stable, as [`param_automation()`][Self::param_automation], and with the same
     /// capacity, rebasing and conditions). Modulation of one voice (an event with a note id, key or
-    /// channel) is not in it. Empty in every wrapper but CLAP.
+    /// channel) is not in it but in [`voice_modulation()`][Self::voice_modulation]. Empty in every
+    /// wrapper but CLAP.
     // DELTON FORK DELTA: hmod-1
     fn param_modulation(&self) -> &[ParamModulationPoint] {
         &[]
@@ -80,6 +81,25 @@ pub trait ProcessContext<P: Plugin> {
     /// themselves were still modulated).
     // DELTON FORK DELTA: hmod-1
     fn param_modulation_overflowed(&self) -> bool {
+        false
+    }
+
+    /// The host's modulation of single voices for this process call, as points sorted by `timing`
+    /// (stable, and with the capacity, rebasing and conditions of
+    /// [`param_automation()`][Self::param_automation]). A point is an event with a note id, key or
+    /// channel for a parameter with a
+    /// [poly modulation ID][crate::params::Param::poly_modulation_id]; such a plugin gets no
+    /// [`NoteEvent::PolyModulation`][crate::midi::NoteEvent::PolyModulation] for it. Empty in every
+    /// wrapper but CLAP.
+    // DELTON FORK DELTA: hmod-2
+    fn voice_modulation(&self) -> &[VoiceModulationPoint] {
+        &[]
+    }
+
+    /// Whether this process call had more voice modulation points than
+    /// [`Plugin::RAW_PARAM_AUTOMATION_CAPACITY`]; the excess was dropped.
+    // DELTON FORK DELTA: hmod-2
+    fn voice_modulation_overflowed(&self) -> bool {
         false
     }
 
@@ -212,6 +232,27 @@ pub struct ParamModulationPoint {
     pub previous_normalized_offset: f32,
     /// The parameter's unmodulated normalized value when the host sent this event.
     pub normalized_value: f32,
+}
+
+/// The host's modulation offset of one parameter for the voices an event names, within the current
+/// process call. See [`ProcessContext::voice_modulation()`]. For those voices the offset is on top
+/// of the unmodulated value and replaces the whole parameter's offset; it stays until another
+/// point for them, or until their note ends.
+// DELTON FORK DELTA: hmod-2
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceModulationPoint {
+    /// Relative to the buffer of this process call.
+    pub timing: u32,
+    pub param: ParamPtr,
+    /// The voice's note id, or -1 for any.
+    pub note_id: i32,
+    /// The note's channel, or -1 for any.
+    pub channel: i16,
+    /// The note's key, or -1 for any.
+    pub key: i16,
+    /// The offset from here on, normalized as
+    /// [`ParamAutomationPoint::normalized_value`] is. Not clamped.
+    pub normalized_offset: f32,
 }
 
 /// One host parameter automation point within the current process call.

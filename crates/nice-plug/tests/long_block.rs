@@ -29,6 +29,8 @@ struct Call {
     raw: Vec<u32>,
     // DELTON FORK DELTA: hmod-1
     mods: Vec<(u32, f32)>,
+    // DELTON FORK DELTA: hmod-2: time, note id, channel, key, offset.
+    voice_mods: Vec<(u32, i32, i16, i16, f32)>,
     tempo: f64,
     pos_beats: f64,
     pos_seconds: f64,
@@ -41,6 +43,9 @@ struct Call {
 
 thread_local! {
     static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+    /// DELTON FORK DELTA: hmod-2: whether the probes made on this thread give their gain a poly
+    /// modulation ID.
+    static POLY_GAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Params)]
@@ -55,14 +60,17 @@ struct Probe<const ACCURATE: bool> {
 
 impl<const ACCURATE: bool> Default for Probe<ACCURATE> {
     fn default() -> Self {
+        let mut gain = FloatParam::new(
+            "Gain",
+            DEFAULT_GAIN,
+            FloatRange::Linear { min: 0.0, max: 1.0 },
+        );
+        // DELTON FORK DELTA: hmod-2
+        if POLY_GAIN.get() {
+            gain = gain.with_poly_modulation_id(1);
+        }
         Self {
-            params: Arc::new(GainParams {
-                gain: FloatParam::new(
-                    "Gain",
-                    DEFAULT_GAIN,
-                    FloatRange::Linear { min: 0.0, max: 1.0 },
-                ),
-            }),
+            params: Arc::new(GainParams { gain }),
         }
     }
 }
@@ -116,6 +124,12 @@ impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
             .param_modulation()
             .iter()
             .map(|p| (p.timing, p.normalized_offset))
+            .collect();
+        // DELTON FORK DELTA: hmod-2
+        call.voice_mods = context
+            .voice_modulation()
+            .iter()
+            .map(|p| (p.timing, p.note_id, p.channel, p.key, p.normalized_offset))
             .collect();
         let transport = context.transport();
         call.tempo = transport.tempo.unwrap_or(-1.0);
@@ -624,6 +638,46 @@ fn clap_a_modulation_of_one_voice_leaves_the_parameter() {
     let (calls, _) = run_clap(false, &Block::of(events));
     assert_eq!(calls[0].mods, [(10, 0.25)]);
     assert_eq!(calls.last().unwrap().gain, DEFAULT_GAIN + 0.25);
+}
+
+// DELTON FORK DELTA: hmod-2
+#[test]
+fn clap_a_modulation_of_one_voice_is_given_with_a_poly_modulation_id() {
+    let events = || {
+        vec![
+            Event::GainMod(10, 0.25, 5, -1, -1),
+            Event::GainMod(140, -0.5, -1, 2, 60),
+            Event::GainMod(141, f64::NAN, 5, -1, -1),
+        ]
+    };
+    let given = |calls: &[Call]| {
+        let mut start = 0;
+        let mut all = Vec::new();
+        for call in calls {
+            all.extend(
+                call.voice_mods
+                    .iter()
+                    .map(|&(time, id, channel, key, offset)| {
+                        (start + time as usize, id, channel, key, offset)
+                    }),
+            );
+            assert_eq!(call.mods, []);
+            assert_eq!(call.gain, DEFAULT_GAIN);
+            start += call.frames;
+        }
+        all
+    };
+    POLY_GAIN.set(true);
+    let (calls, _) = run_clap(false, &Block::of(events()));
+    assert!(calls.len() > 1);
+    assert_eq!(
+        given(&calls),
+        [(10, 5, -1, -1, 0.25), (140, -1, 2, 60, -0.5)]
+    );
+    // Without the ID there is nothing to give.
+    POLY_GAIN.set(false);
+    let (calls, _) = run_clap(false, &Block::of(events()));
+    assert_eq!(given(&calls), []);
 }
 
 #[test]

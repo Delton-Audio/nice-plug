@@ -206,7 +206,11 @@ pub enum NoteEvent<S> {
     },
     /// A polyphonic modulation event, available on [`MidiConfig::Basic`] and up. This will only be
     /// sent for parameters that were decorated with the `.with_poly_modulation_id()` modifier, and
-    /// only by supported hosts. This event contains a _normalized offset value_ for the parameter's
+    /// only by supported hosts. A plugin with
+    /// [`Plugin::RAW_PARAM_AUTOMATION`][crate::plugin::Plugin::RAW_PARAM_AUTOMATION] does not get
+    /// it: see
+    /// [`ProcessContext::voice_modulation()`][crate::context::process::ProcessContext::voice_modulation].
+    /// This event contains a _normalized offset value_ for the parameter's
     /// current, **unmodulated** value. That is, an offset for the current value before monophonic
     /// modulation is applied, as polyphonic modulation overrides monophonic modulation. There are
     /// multiple ways to incorporate this polyphonic modulation into a synthesizer, but a simple way
