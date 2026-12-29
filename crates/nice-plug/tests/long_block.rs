@@ -39,6 +39,12 @@ struct Call {
     bar_number: i32,
     aux_frames: usize,
     aux_peak: f32,
+    // DELTON FORK DELTA: mout-2: the raw SysEx of the call, whether each was sent back, and the
+    // times of the SysEx that came as note events.
+    sysex: Vec<(u32, Vec<u8>)>,
+    sysex_sent: Vec<bool>,
+    sysex_events: Vec<u32>,
+    sysex_overflowed: bool,
 }
 
 thread_local! {
@@ -54,11 +60,29 @@ struct GainParams {
     gain: FloatParam,
 }
 
-struct Probe<const ACCURATE: bool> {
+// DELTON FORK DELTA: mout-2: a SysEx type, so that the note event form can be seen
+#[derive(Debug, Clone, PartialEq)]
+struct Dump;
+
+// DELTON FORK DELTA: mout-2
+impl SysExMessage for Dump {
+    type Buffer = [u8; 3];
+
+    fn from_buffer(buffer: &[u8]) -> Option<Self> {
+        (buffer.first() == Some(&0xf0)).then_some(Dump)
+    }
+
+    fn as_buffer(&self) -> (Self::Buffer, usize) {
+        ([0xf0, 1, 0xf7], 3)
+    }
+}
+
+/// `SYSEX` is the probe's raw SysEx capacity; 0 is off.
+struct Probe<const ACCURATE: bool, const SYSEX: usize = 0> {
     params: Arc<GainParams>,
 }
 
-impl<const ACCURATE: bool> Default for Probe<ACCURATE> {
+impl<const ACCURATE: bool, const SYSEX: usize> Default for Probe<ACCURATE, SYSEX> {
     fn default() -> Self {
         let mut gain = FloatParam::new(
             "Gain",
@@ -75,7 +99,7 @@ impl<const ACCURATE: bool> Default for Probe<ACCURATE> {
     }
 }
 
-impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
+impl<const ACCURATE: bool, const SYSEX: usize> Plugin for Probe<ACCURATE, SYSEX> {
     const NAME: &'static str = "Long Block Probe";
     const VENDOR: &'static str = "Nice";
     const URL: &'static str = "https://example.com";
@@ -91,9 +115,12 @@ impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
     const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
     const SAMPLE_ACCURATE_AUTOMATION: bool = ACCURATE;
     const RAW_PARAM_AUTOMATION: bool = true;
+    // DELTON FORK DELTA: mout-2
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::Basic;
+    const RAW_SYSEX_CAPACITY: usize = SYSEX;
 
     type Editor = ();
-    type SysExMessage = ();
+    type SysExMessage = Dump;
     type BackgroundTask = ();
 
     fn params(&self) -> Arc<dyn Params> {
@@ -112,8 +139,24 @@ impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
             ..Call::default()
         };
         while let Some(event) = context.next_event() {
+            // DELTON FORK DELTA: mout-2
+            if let NoteEvent::MidiSysEx { timing, .. } = event {
+                call.sysex_events.push(timing);
+                continue;
+            }
             call.notes.push(event.timing());
         }
+        // DELTON FORK DELTA: mout-2: send each message back
+        call.sysex = context
+            .raw_sysex()
+            .map(|(time, bytes)| (time, bytes.to_vec()))
+            .collect();
+        call.sysex_overflowed = context.raw_sysex_overflowed();
+        call.sysex_sent = call
+            .sysex
+            .iter()
+            .map(|(time, bytes)| context.try_send_sysex(*time, bytes))
+            .collect();
         call.raw = context
             .param_automation()
             .iter()
@@ -153,7 +196,7 @@ impl<const ACCURATE: bool> Plugin for Probe<ACCURATE> {
     }
 }
 
-impl<const ACCURATE: bool> ClapPlugin for Probe<ACCURATE> {
+impl<const ACCURATE: bool, const SYSEX: usize> ClapPlugin for Probe<ACCURATE, SYSEX> {
     const CLAP_ID: &'static str = "com.example.long-block-probe";
     const CLAP_DESCRIPTION: Option<&'static str> = None;
     const CLAP_MANUAL_URL: Option<&'static str> = None;
@@ -161,17 +204,17 @@ impl<const ACCURATE: bool> ClapPlugin for Probe<ACCURATE> {
     const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect];
 }
 
-impl<const ACCURATE: bool> Vst3Plugin for Probe<ACCURATE> {
+impl<const ACCURATE: bool, const SYSEX: usize> Vst3Plugin for Probe<ACCURATE, SYSEX> {
     const VST3_CLASS_ID: [u8; 16] = *b"LongBlockProbe!!";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx];
 }
 
 macro_rules! exports {
-    ($name:ident, $accurate:literal) => {
+    ($name:ident, $accurate:literal, $sysex:literal) => {
         mod $name {
             use super::*;
-            nice_plug::nice_export_clap!(@unexported Probe<$accurate>);
-            nice_plug::nice_export_vst3!(@unexported Probe<$accurate>);
+            nice_plug::nice_export_clap!(@unexported Probe<$accurate, $sysex>);
+            nice_plug::nice_export_vst3!(@unexported Probe<$accurate, $sysex>);
 
             pub fn clap_factory() -> *const c_void {
                 assert!(self::clap::init(c"probe".as_ptr()));
@@ -188,8 +231,11 @@ macro_rules! exports {
     };
 }
 
-exports!(plain, false);
-exports!(accurate, true);
+exports!(plain, false, 0);
+exports!(accurate, true, 0);
+// DELTON FORK DELTA: mout-2
+exports!(raw, false, 64);
+exports!(raw_accurate, true, 64);
 
 /// Planar storage for one port, and the pointer array a host hands over.
 struct Port {
@@ -219,6 +265,8 @@ enum Event {
     Transport(u32, f64, f64, f64, bool),
     /// DELTON FORK DELTA: hmod-1: a modulation of the gain: time, amount, note id, channel, key.
     GainMod(u32, f64, i32, i16, i16),
+    /// DELTON FORK DELTA: mout-2: a SysEx message.
+    SysEx(u32, &'static [u8]),
 }
 
 struct Block {
@@ -234,6 +282,8 @@ struct Block {
     playing: bool,
     /// Whether it has a tempo.
     has_tempo: bool,
+    /// DELTON FORK DELTA: mout-2: whether the plugin takes SysEx raw.
+    raw_sysex: bool,
 }
 
 impl Block {
@@ -246,6 +296,7 @@ impl Block {
             aux_channels: None,
             playing: true,
             has_tempo: true,
+            raw_sysex: false,
         }
     }
 }
@@ -304,6 +355,8 @@ enum Stored {
     Transport(clap_sys::events::clap_event_transport),
     // DELTON FORK DELTA: hmod-1
     Mod(clap_sys::events::clap_event_param_mod),
+    // DELTON FORK DELTA: mout-2
+    SysEx(clap_sys::events::clap_event_midi_sysex),
 }
 
 unsafe extern "C" fn events_size(list: *const clap_sys::events::clap_input_events) -> u32 {
@@ -319,13 +372,28 @@ unsafe extern "C" fn events_get(
         Stored::Value(e) => &e.header,
         Stored::Transport(e) => &e.header,
         Stored::Mod(e) => &e.header,
+        Stored::SysEx(e) => &e.header,
     }
+}
+
+// DELTON FORK DELTA: mout-2
+thread_local! {
+    /// The SysEx the plugin sent: its time in the host's block and its bytes.
+    static SENT: RefCell<Vec<(u32, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
 }
 
 unsafe extern "C" fn try_push(
     _: *const clap_sys::events::clap_output_events,
-    _: *const clap_sys::events::clap_event_header,
+    event: *const clap_sys::events::clap_event_header,
 ) -> bool {
+    use clap_sys::events::{CLAP_EVENT_MIDI_SYSEX, clap_event_midi_sysex};
+
+    // DELTON FORK DELTA: mout-2
+    if unsafe { (*event).type_ } == CLAP_EVENT_MIDI_SYSEX {
+        let sysex = unsafe { &*event.cast::<clap_event_midi_sysex>() };
+        let bytes = unsafe { std::slice::from_raw_parts(sysex.buffer, sysex.size as usize) };
+        SENT.with_borrow_mut(|sent| sent.push((sysex.header.time, bytes.to_vec())));
+    }
     true
 }
 
@@ -357,10 +425,12 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
         request_process: Some(request),
         request_callback: Some(request),
     };
-    let factory = if accurate {
-        self::accurate::clap_factory()
-    } else {
-        plain::clap_factory()
+    // DELTON FORK DELTA: mout-2: a block with SysEx has the probe that takes it raw
+    let factory = match (accurate, block.raw_sysex) {
+        (false, false) => plain::clap_factory(),
+        (true, false) => self::accurate::clap_factory(),
+        (false, true) => raw::clap_factory(),
+        (true, true) => raw_accurate::clap_factory(),
     }
     .cast::<clap_plugin_factory>();
     let plugin = unsafe {
@@ -384,6 +454,7 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
         assert!(p.activate.unwrap()(plugin, SAMPLE_RATE, 1, MAX as u32));
         assert!(p.start_processing.unwrap()(plugin));
         CALLS.with_borrow_mut(Vec::clear);
+        SENT.with_borrow_mut(Vec::clear);
 
         let stored: Vec<Stored> = block
             .events
@@ -426,6 +497,18 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
                     }
                     Stored::Transport(transport)
                 }
+                Event::SysEx(time, bytes) => Stored::SysEx(clap_event_midi_sysex {
+                    header: clap_event_header {
+                        size: size_of::<clap_event_midi_sysex>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_MIDI_SYSEX,
+                        flags: 0,
+                    },
+                    port_index: 0,
+                    buffer: bytes.as_ptr(),
+                    size: bytes.len() as u32,
+                }),
                 Event::GainMod(time, amount, note_id, channel, key) => {
                     Stored::Mod(clap_event_param_mod {
                         header: clap_event_header {
@@ -619,6 +702,127 @@ fn events() -> Vec<Event> {
         Event::Note(140),
         Event::Gain(145, 0.75),
     ]
+}
+
+// DELTON FORK DELTA: mout-2
+const SHORT: &[u8] = &[0xf0, 1, 0xf7];
+const LONGER: &[u8] = &[0xf0, 2, 3, 4, 5, 6, 0xf7];
+/// Fits no 64 byte capacity.
+const HUGE: &[u8] = &{
+    let mut bytes = [7; 70];
+    bytes[0] = 0xf0;
+    bytes[69] = 0xf7;
+    bytes
+};
+
+/// Messages out of order in time, one that does not fit, and two that are not whole.
+// DELTON FORK DELTA: mout-2
+fn sysex_events() -> Vec<Event> {
+    vec![
+        Event::SysEx(140, SHORT),
+        Event::SysEx(5, LONGER),
+        Event::SysEx(64, HUGE),
+        Event::SysEx(64, SHORT),
+        Event::SysEx(70, &[0xf0, 1, 2]),
+        Event::SysEx(71, &[0xf0, 0x90, 0xf7]),
+        Event::SysEx(64, LONGER),
+        // For the sample accurate probe to cut at.
+        Event::Gain(145, 0.75),
+    ]
+}
+
+/// The messages of `calls` at their times in the host's block, each sent back.
+// DELTON FORK DELTA: mout-2
+fn given_sysex(calls: &[Call]) -> Vec<(u32, Vec<u8>)> {
+    let mut start = 0;
+    let mut all = Vec::new();
+    for call in calls {
+        assert_eq!(call.sysex_events, [0; 0]);
+        assert_eq!(call.sysex_sent, vec![true; call.sysex.len()]);
+        for (time, bytes) in &call.sysex {
+            assert!((*time as usize) < call.frames);
+            all.push((start + time, bytes.clone()));
+        }
+        start += call.frames as u32;
+    }
+    all
+}
+
+// DELTON FORK DELTA: mout-2
+fn assert_raw_sysex(calls: &[Call], frames: &[usize]) {
+    let expected = vec![
+        (5, LONGER.to_vec()),
+        (64, SHORT.to_vec()),
+        (64, LONGER.to_vec()),
+        (140, SHORT.to_vec()),
+    ];
+    assert_eq!(column(calls, |c| c.frames), frames);
+    assert_eq!(given_sysex(calls), expected);
+    assert_eq!(SENT.with_borrow(Clone::clone), expected);
+}
+
+// DELTON FORK DELTA: mout-2
+fn raw_block(events: Vec<Event>) -> Block {
+    Block {
+        raw_sysex: true,
+        ..Block::of(events)
+    }
+}
+
+// DELTON FORK DELTA: mout-2
+#[test]
+fn clap_raw_sysex_is_given_and_sent_piece_by_piece() {
+    // The host gives CLAP events in order.
+    let mut events = sysex_events();
+    events.sort_by_key(|event| match *event {
+        Event::SysEx(time, _) | Event::Gain(time, _) => time,
+        _ => 0,
+    });
+    let (calls, _) = run_clap(false, &raw_block(events.clone()));
+    assert_raw_sysex(&calls, &[64, 64, 32]);
+    assert_eq!(
+        column(&calls, |c| c.sysex_overflowed),
+        [false, true, false]
+    );
+    let (calls, _) = run_clap(true, &raw_block(events));
+    assert_raw_sysex(&calls, &[64, 64, 17, 15]);
+}
+
+// DELTON FORK DELTA: mout-2
+#[test]
+fn clap_without_a_capacity_sysex_is_a_note_event() {
+    let events = vec![Event::SysEx(5, SHORT), Event::SysEx(70, LONGER)];
+    let (calls, _) = run_clap(false, &Block::of(events));
+    assert_eq!(
+        column(&calls, |c| c.sysex_events.clone()),
+        [vec![5], vec![6], vec![]]
+    );
+    assert_eq!(column(&calls, |c| c.sysex.len()), [0, 0, 0]);
+    assert_eq!(SENT.with_borrow(Clone::clone), []);
+}
+
+// DELTON FORK DELTA: mout-2
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_raw_sysex_is_given_and_sent_piece_by_piece() {
+    // One room for the host's block: HUGE is dropped, the rest is 20 bytes.
+    let (calls, _) = vst3_host::run(false, &raw_block(sysex_events()));
+    assert_raw_sysex(&calls, &[64, 64, 32]);
+    let (calls, _) = vst3_host::run(true, &raw_block(sysex_events()));
+    assert_raw_sysex(&calls, &[64, 64, 17, 15]);
+}
+
+// DELTON FORK DELTA: mout-2
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_without_a_capacity_sysex_is_a_note_event() {
+    let events = vec![Event::SysEx(5, SHORT), Event::SysEx(70, LONGER)];
+    let (calls, _) = vst3_host::run(false, &Block::of(events));
+    assert_eq!(
+        column(&calls, |c| c.sysex_events.clone()),
+        [vec![5], vec![6], vec![]]
+    );
+    assert_eq!(column(&calls, |c| c.sysex.len()), [0, 0, 0]);
 }
 
 // DELTON FORK DELTA: hmod-1
@@ -860,7 +1064,8 @@ mod vst3_host {
         AudioBusBuffers, AudioBusBuffers__type0, Event as VstEvent, Event__type0, IAudioProcessor,
         IAudioProcessorTrait, IComponent, IComponentTrait, IEditController, IEditControllerTrait,
         IEventList, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
-        IParameterChangesTrait, NoteOnEvent, ParameterInfo, ProcessContext as VstContext,
+        DataEvent, IParameterChangesTrait, NoteOnEvent, ParameterInfo,
+        ProcessContext as VstContext,
         ProcessData, ProcessSetup,
     };
     use ::vst3::Steinberg::{
@@ -869,7 +1074,8 @@ mod vst3_host {
     };
     use ::vst3::{Class, ComPtr, ComWrapper, Interface};
 
-    struct Notes(Vec<u32>);
+    // DELTON FORK DELTA: mout-2: and SysEx, after the notes
+    struct Notes(Vec<u32>, Vec<(u32, &'static [u8])>);
 
     impl Class for Notes {
         type Interfaces = (IEventList,);
@@ -877,12 +1083,27 @@ mod vst3_host {
 
     impl IEventListTrait for Notes {
         unsafe fn getEventCount(&self) -> int32 {
-            self.0.len() as int32
+            (self.0.len() + self.1.len()) as int32
         }
 
         unsafe fn getEvent(&self, index: int32, e: *mut VstEvent) -> tresult {
             let Some(&time) = self.0.get(index as usize) else {
-                return kResultFalse;
+                // DELTON FORK DELTA: mout-2
+                let Some(&(time, bytes)) = self.1.get(index as usize - self.0.len()) else {
+                    return kResultFalse;
+                };
+                unsafe {
+                    let mut event: VstEvent = std::mem::zeroed();
+                    event.sampleOffset = time as int32;
+                    event.r#type = 2; // kDataEvent
+                    event.__field0.data = DataEvent {
+                        size: bytes.len() as u32,
+                        r#type: 0, // kMidiSysEx
+                        bytes: bytes.as_ptr(),
+                    };
+                    e.write(event);
+                }
+                return kResultOk;
             };
             unsafe {
                 e.write(VstEvent {
@@ -908,6 +1129,35 @@ mod vst3_host {
 
         unsafe fn addEvent(&self, _: *mut VstEvent) -> tresult {
             kResultFalse
+        }
+    }
+
+    // DELTON FORK DELTA: mout-2
+    /// The SysEx the plugin added, its bytes read only after `process`: they must still be there.
+    struct Out(RefCell<Vec<(u32, *const u8, u32)>>);
+
+    impl Class for Out {
+        type Interfaces = (IEventList,);
+    }
+
+    impl IEventListTrait for Out {
+        unsafe fn getEventCount(&self) -> int32 {
+            0
+        }
+
+        unsafe fn getEvent(&self, _: int32, _: *mut VstEvent) -> tresult {
+            kResultFalse
+        }
+
+        unsafe fn addEvent(&self, e: *mut VstEvent) -> tresult {
+            let event = unsafe { &*e };
+            if event.r#type == 2 {
+                let data = unsafe { event.__field0.data };
+                self.0
+                    .borrow_mut()
+                    .push((event.sampleOffset as u32, data.bytes, data.size));
+            }
+            kResultOk
         }
     }
 
@@ -968,10 +1218,12 @@ mod vst3_host {
     }
 
     pub fn run(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
-        let raw = if accurate {
-            super::accurate::vst3_factory()
-        } else {
-            plain::vst3_factory()
+        // DELTON FORK DELTA: mout-2
+        let raw = match (accurate, block.raw_sysex) {
+            (false, false) => plain::vst3_factory(),
+            (true, false) => super::accurate::vst3_factory(),
+            (false, true) => super::raw::vst3_factory(),
+            (true, true) => super::raw_accurate::vst3_factory(),
         };
         let factory = unsafe { ComPtr::<IPluginFactory>::from_raw(raw.cast()) }.unwrap();
         let mut info: PClassInfo = unsafe { std::mem::zeroed() };
@@ -1024,7 +1276,18 @@ mod vst3_host {
                 _ => None,
             })
             .collect();
-        let events = ComWrapper::new(Notes(notes))
+        // DELTON FORK DELTA: mout-2
+        let sysex: Vec<(u32, &'static [u8])> = block
+            .events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::SysEx(time, bytes) => Some((time, bytes)),
+                _ => None,
+            })
+            .collect();
+        let sent_list = ComWrapper::new(Out(RefCell::new(Vec::new())));
+        let out_events = sent_list.to_com_ptr::<IEventList>().unwrap();
+        let events = ComWrapper::new(Notes(notes, sysex))
             .to_com_ptr::<IEventList>()
             .unwrap();
         let queues = if points.is_empty() {
@@ -1085,10 +1348,19 @@ mod vst3_host {
         data.inputs = inputs.as_mut_ptr();
         data.outputs = &mut outputs;
         data.inputEvents = events.as_ptr();
+        data.outputEvents = out_events.as_ptr();
         data.inputParameterChanges = changes.as_ptr();
         data.processContext = &mut context;
         let result = logging_to_the_test(|| unsafe { processor.process(&mut data) });
         assert_eq!(result, kResultOk);
+        // DELTON FORK DELTA: mout-2
+        SENT.with_borrow_mut(|sent| {
+            sent.clear();
+            for &(time, bytes, len) in sent_list.0.borrow().iter() {
+                let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                sent.push((time, bytes.to_vec()));
+            }
+        });
 
         unsafe {
             processor.setProcessing(0);

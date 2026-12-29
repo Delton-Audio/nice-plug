@@ -192,6 +192,35 @@ pub trait ProcessContext<P: Plugin> {
         event: PluginNoteEvent<P>,
     ) -> Result<(), (PluginNoteEvent<P>, SendEventError)>;
 
+    /// The SysEx messages the host sent for this process call, as `(timing, bytes)` sorted by
+    /// `timing` (stable), each a whole message from `0xF0` to `0xF7`. `timing` is relative to the
+    /// buffer of this call, as for [`param_automation()`][Self::param_automation]. Empty unless
+    /// [`Plugin::RAW_SYSEX_CAPACITY`] is not 0 and [`Plugin::MIDI_INPUT`] is set; such a plugin
+    /// gets no [`NoteEvent::MidiSysEx`][crate::midi::NoteEvent::MidiSysEx] for them. A message
+    /// that is not framed so, or has a byte over `0x7F` between the two, is dropped. Always empty
+    /// in the standalone wrapper.
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex(&self) -> RawSysEx<'_> {
+        RawSysEx::default()
+    }
+
+    /// Whether a message of this process call did not fit
+    /// [`Plugin::RAW_SYSEX_CAPACITY`] and was dropped whole.
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex_overflowed(&self) -> bool {
+        false
+    }
+
+    /// Sends one whole SysEx message, `0xF0` to `0xF7`, to the host at sample `timing` of this
+    /// call. The bytes are copied before this returns. `false` when nothing was sent: the plugin
+    /// has no [`Plugin::RAW_SYSEX_CAPACITY`] or no [`Plugin::MIDI_OUTPUT`], the message is not
+    /// framed so or has a byte over `0x7F` inside, it does not fit what is left of the capacity,
+    /// or the host refused it.
+    // DELTON FORK DELTA: mout-2
+    fn try_send_sysex(&mut self, _timing: u32, _bytes: &[u8]) -> bool {
+        false
+    }
+
     /// Update the current latency of the plugin. If the plugin is currently processing audio, then
     /// this may cause audio playback to be restarted.
     fn set_latency_samples(&self, samples: u32);
@@ -267,6 +296,54 @@ pub struct ParamAutomationPoint {
     /// The normalized value (0..=1) at that offset.
     pub normalized_value: f32,
 }
+
+/// Whether `bytes` are one whole SysEx message: `0xF0`, any number of data bytes (`0x7F` at
+/// most), `0xF7`.
+// DELTON FORK DELTA: mout-2
+pub fn is_whole_sysex(bytes: &[u8]) -> bool {
+    match bytes {
+        [0xf0, data @ .., 0xf7] => data.iter().all(|byte| *byte < 0x80),
+        _ => false,
+    }
+}
+
+/// The messages of [`ProcessContext::raw_sysex()`], as `(timing, bytes)`.
+// DELTON FORK DELTA: mout-2
+#[derive(Debug, Clone, Default)]
+pub struct RawSysEx<'a> {
+    entries: std::slice::Iter<'a, (u32, u32, u32)>,
+    bytes: &'a [u8],
+}
+
+// DELTON FORK DELTA: mout-2
+impl<'a> RawSysEx<'a> {
+    /// The messages `entries` describe, each as `(timing, start, length)` into `bytes`. For the
+    /// wrappers; an entry outside `bytes` gives an empty message.
+    pub fn new(entries: &'a [(u32, u32, u32)], bytes: &'a [u8]) -> Self {
+        Self {
+            entries: entries.iter(),
+            bytes,
+        }
+    }
+}
+
+// DELTON FORK DELTA: mout-2
+impl<'a> Iterator for RawSysEx<'a> {
+    type Item = (u32, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let &(timing, start, length) = self.entries.next()?;
+        let range = start as usize..start as usize + length as usize;
+        Some((timing, self.bytes.get(range).unwrap_or(&[])))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+// DELTON FORK DELTA: mout-2
+impl ExactSizeIterator for RawSysEx<'_> {}
 
 /// An error occurred while sending an event with [`ProcessContext::try_send_event()`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

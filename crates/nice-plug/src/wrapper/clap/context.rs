@@ -31,6 +31,9 @@ use crate::wrapper::clap::ClapPlugin;
 use crate::wrapper::util::{clamp_output_event_timing, strlcpy};
 // DELTON FORK DELTA
 use crate::wrapper::util::raw_automation::RawAutomation;
+// DELTON FORK DELTA: mout-2
+use crate::wrapper::util::raw_sysex::RawSysExList;
+use nice_plug_core::context::process::{RawSysEx, is_whole_sysex};
 
 /// An [`ActivateContext`] implementation for the wrapper.
 ///
@@ -63,6 +66,11 @@ pub(crate) struct WrapperProcessContext<'a, P: ClapPlugin> {
     pub(super) raw_modulation_guard: AtomicRef<'a, RawAutomation<ParamModulationPoint>>,
     // DELTON FORK DELTA: hmod-2
     pub(super) raw_voice_modulation_guard: AtomicRef<'a, RawAutomation<VoiceModulationPoint>>,
+    // DELTON FORK DELTA: mout-2
+    pub(super) raw_sysex_guard: AtomicRef<'a, RawSysExList>,
+    // DELTON FORK DELTA: mout-2
+    /// The bytes `try_send_sysex` has sent this call.
+    pub(super) raw_sysex_sent: usize,
     //pub(super) output_events_guard: AtomicRefMut<'a, VecDeque<PluginNoteEvent<P>>>,
     pub(super) transport: Transport,
     // used to clamp out of bounds events to the buffer's length.
@@ -178,6 +186,58 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
 
     fn next_event(&mut self) -> Option<PluginNoteEvent<P>> {
         self.input_events_guard.pop_front()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex(&self) -> RawSysEx<'_> {
+        self.raw_sysex_guard.iter()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex_overflowed(&self) -> bool {
+        self.raw_sysex_guard.overflowed()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn try_send_sysex(&mut self, timing: u32, bytes: &[u8]) -> bool {
+        use clap_sys::events::{
+            CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI_SYSEX, clap_event_header,
+            clap_event_midi_sysex,
+        };
+
+        if P::MIDI_OUTPUT == MidiConfig::None
+            || self.host_out_events.is_null()
+            || !is_whole_sysex(bytes)
+            || bytes.len() > P::RAW_SYSEX_CAPACITY - self.raw_sysex_sent
+        {
+            return false;
+        }
+
+        let event = clap_event_midi_sysex {
+            header: clap_event_header {
+                size: mem::size_of::<clap_event_midi_sysex>() as u32,
+                time: clamp_output_event_timing(
+                    timing + self.current_sample_idx,
+                    self.total_buffer_len,
+                ),
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                type_: CLAP_EVENT_MIDI_SYSEX,
+                flags: 0,
+            },
+            port_index: 0,
+            // The host copies the bytes before `try_push` returns (`clap/events.h`)
+            buffer: bytes.as_ptr(),
+            size: bytes.len() as u32,
+        };
+        // SAFETY: The queue is the host's and the event lives through the call.
+        let pushed = unsafe {
+            clap_call! { self.host_out_events=>try_push(self.host_out_events, &event.header) }
+        };
+        if pushed {
+            self.raw_sysex_sent += bytes.len();
+        }
+
+        pushed
     }
 
     fn try_send_event(

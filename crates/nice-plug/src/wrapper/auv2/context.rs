@@ -35,6 +35,10 @@ use super::midi;
 use super::wrapper::{Task, Wrapper};
 use super::AuPlugin;
 use crate::wrapper::util::raw_automation::RawAutomation;
+// DELTON FORK DELTA: mout-2
+use crate::wrapper::util::raw_sysex::RawSysExList;
+use nice_plug_core::context::process::{RawSysEx, is_whole_sysex};
+use nice_plug_core::midi::MidiConfig;
 
 /// An [`ActivateContext`] implementation for the wrapper.
 ///
@@ -63,6 +67,12 @@ pub(crate) struct WrapperProcessContext<'a, P: AuPlugin> {
     // DELTON FORK DELTA: au-4b
     /// The bytes of this block's outgoing messages.
     pub(super) output_bytes: AtomicRefMut<'a, Vec<u8>>,
+    // DELTON FORK DELTA: mout-2
+    /// This block's SysEx input.
+    pub(super) raw_sysex: AtomicRef<'a, RawSysExList>,
+    // DELTON FORK DELTA: mout-2
+    /// The bytes `try_send_sysex` has queued this block.
+    pub(super) raw_sysex_sent: usize,
 }
 
 impl<P: AuPlugin> ActivateContext<P> for WrapperActivateContext<'_, P> {
@@ -127,6 +137,42 @@ impl<P: AuPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
         }
 
         event
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex(&self) -> RawSysEx<'_> {
+        self.raw_sysex.iter()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex_overflowed(&self) -> bool {
+        self.raw_sysex.overflowed()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn try_send_sysex(&mut self, timing: u32, bytes: &[u8]) -> bool {
+        // A CoreMIDI packet holds 65535 bytes at most
+        if P::MIDI_OUTPUT == MidiConfig::None
+            || !is_whole_sysex(bytes)
+            || bytes.len() > u16::MAX as usize
+            || bytes.len() > P::RAW_SYSEX_CAPACITY - self.raw_sysex_sent
+        {
+            return false;
+        }
+
+        let start = self.output_bytes.len();
+        if start + bytes.len() > self.output_bytes.capacity()
+            || self.output_events.len() >= self.output_events.capacity()
+        {
+            return false;
+        }
+
+        self.output_bytes.extend_from_slice(bytes);
+        self.output_events
+            .push((timing, start as u32, bytes.len() as u32));
+        self.raw_sysex_sent += bytes.len();
+
+        true
     }
 
     fn try_send_event(

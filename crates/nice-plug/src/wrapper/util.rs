@@ -18,6 +18,8 @@ pub(crate) mod notice_flag;
 pub mod panic_probe;
 // DELTON FORK DELTA
 pub(crate) mod raw_automation;
+// DELTON FORK DELTA: mout-2
+pub(crate) mod raw_sysex;
 
 /// The bit that controls flush-to-zero behavior for denormals in 32 and 64-bit floating point
 /// numbers on x86 family architectures. Rust 1.75 deprecated the built in functions for controlling

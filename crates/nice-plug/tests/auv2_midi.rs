@@ -46,6 +46,8 @@ static LOG_LEN: AtomicUsize = AtomicUsize::new(0);
 static OUT_LOG: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 static OUT_LEN: AtomicUsize = AtomicUsize::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
+/// The raw SysEx the MIDI out callback saw, one entry per packet.
+static OUT_SYSEX: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
 
 #[derive(Params, Default)]
 struct TestSynthParams {}
@@ -75,6 +77,9 @@ impl Plugin for TestSynth {
     type SysExMessage = ();
     type BackgroundTask = ();
 
+    // DELTON FORK DELTA: mout-2, raw SysEx
+    const RAW_SYSEX_CAPACITY: usize = 4096;
+
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
     }
@@ -89,6 +94,20 @@ impl Plugin for TestSynth {
             for sample in channel_samples {
                 *sample = 0.0;
             }
+        }
+
+        // DELTON FORK DELTA: mout-2, every raw message goes back out
+        let mut message = [0u8; 1024];
+        let mut index = 0;
+        loop {
+            let Some((timing, length)) = context.raw_sysex().nth(index).map(|(timing, bytes)| {
+                message[..bytes.len()].copy_from_slice(bytes);
+                (timing, bytes.len())
+            }) else {
+                break;
+            };
+            assert!(context.try_send_sysex(timing, &message[..length]));
+            index += 1;
         }
 
         // No allocation and no lock in here: the log is a static array of atomics
@@ -350,6 +369,21 @@ unsafe extern "C-unwind" fn midi_out_callback(
             let length = (packet.add(8) as *const u16).read_unaligned() as usize;
             let data = packet.add(10);
 
+            if length > 0 && *data == 0xF0 {
+                let bytes = std::slice::from_raw_parts(data, length).to_vec();
+                OUT_SYSEX
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((time_stamp, bytes));
+                let end = data.add(length);
+                packet = if cfg!(target_arch = "aarch64") {
+                    ((end as usize + 3) & !3) as *const u8
+                } else {
+                    end
+                };
+                continue;
+            }
+
             let index = OUT_LEN.load(Ordering::Relaxed);
             if index < OUT_LOG.len() {
                 let first = if length > 0 { *data } else { 0 } as u64;
@@ -394,6 +428,7 @@ fn logged_out() -> Vec<(u64, u64, u64)> {
 fn clear_logs() {
     LOG_LEN.store(0, Ordering::Relaxed);
     OUT_LEN.store(0, Ordering::Relaxed);
+    OUT_SYSEX.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[test]
@@ -520,4 +555,52 @@ fn sysex_is_accepted_and_dropped_for_unit_sysex_type() {
 
     // `()` parses no SysEx
     assert!(logged().is_empty(), "{:?}", logged());
+}
+
+// DELTON FORK DELTA: mout-2
+#[test]
+fn raw_sysex_goes_through_whole_at_the_blocks_start() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    clear_logs();
+    let unit = Unit::new();
+    unit.start(512);
+
+    let callback = MidiOutputCallbackStruct {
+        proc: Some(midi_out_callback),
+        user_data: ptr::null_mut(),
+    };
+    let status = unit.set(
+        kAudioUnitProperty_MIDIOutputCallback,
+        kAudioUnitScope_Global,
+        0,
+        &callback,
+    );
+    assert_eq!(status, 0);
+
+    let mut long = vec![0x11u8; 700];
+    long[0] = 0xF0;
+    long[699] = 0xF7;
+    let mut short = vec![0xF0u8, 0x7D, 0xF7];
+    let mut unframed = vec![0xF0u8, 0x7D, 0x01];
+    for message in [&mut long, &mut short, &mut unframed] {
+        let status = unsafe {
+            MusicDeviceSysEx(
+                unit.0,
+                NonNull::new(message.as_mut_ptr()).unwrap(),
+                message.len() as u32,
+            )
+        };
+        assert_eq!(status, 0);
+    }
+    assert_eq!(unit.render(512), 0);
+
+    let sent = OUT_SYSEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(sent, vec![(0, long), (0, short)]);
+    // Nothing of it is a `NoteEvent`
+    assert!(logged().is_empty(), "{:?}", logged());
+
+    // Given once
+    clear_logs();
+    assert_eq!(unit.render(512), 0);
+    assert!(OUT_SYSEX.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
 }

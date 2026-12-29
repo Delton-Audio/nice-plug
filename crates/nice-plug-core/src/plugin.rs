@@ -152,6 +152,18 @@ pub trait Plugin: Default + Send + 'static {
     // DELTON FORK DELTA
     const RAW_PARAM_AUTOMATION_CAPACITY: usize = 4096;
 
+    /// The bytes of SysEx one process call can take in, and send out, through
+    /// [`ProcessContext::raw_sysex()`][crate::context::process::ProcessContext::raw_sysex()] and
+    /// [`ProcessContext::try_send_sysex()`][crate::context::process::ProcessContext::try_send_sysex()].
+    /// 0, the default, is off: SysEx arrives as
+    /// [`NoteEvent::MidiSysEx`][crate::midi::NoteEvent::MidiSysEx] through
+    /// [`SysExMessage`][Self::SysExMessage]. When it is not 0 the buffers are preallocated, a
+    /// message that does not fit is dropped whole, and at most an eighth as many messages as
+    /// bytes (16 at least) come in per call. Where a wrapper cuts a host block into several calls,
+    /// VST3 counts the capacity per host block, CLAP per call.
+    // DELTON FORK DELTA: mout-2
+    const RAW_SYSEX_CAPACITY: usize = 0;
+
     /// If this is set to true, then the plugin will report itself as having a hard realtime
     /// processing requirement when the host asks for it. Supported hosts will never ask the plugin
     /// to do offline processing.

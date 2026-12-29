@@ -134,6 +134,8 @@ use crate::wrapper::util::buffer_management::{BufferManager, ChannelPointers};
 use crate::wrapper::util::guard::{guard, guard_with};
 // DELTON FORK DELTA
 use crate::wrapper::util::raw_automation::{RawAutomation, clap_value_to_normalized};
+// DELTON FORK DELTA: mout-2
+use crate::wrapper::util::raw_sysex::RawSysExList;
 // DELTON FORK DELTA: hpre-1
 use crate::wrapper::util::notice_flag::NoticeFlag;
 use crate::wrapper::util::{clamp_input_event_timing, hash_param_id, process_wrapper, strlcpy};
@@ -236,6 +238,8 @@ pub struct Wrapper<P: ClapPlugin> {
     raw_modulation: AtomicRefCell<RawAutomation<ParamModulationPoint>>,
     // DELTON FORK DELTA: hmod-2
     raw_voice_modulation: AtomicRefCell<RawAutomation<VoiceModulationPoint>>,
+    // DELTON FORK DELTA: mout-2
+    raw_sysex: AtomicRefCell<RawSysExList>,
     /// The last process status returned by the plugin. This is used for tail handling.
     last_process_status: AtomicCell<ProcessStatus>,
     /// Whether the latency has changed since the last call to `activate`. When this is set,
@@ -864,6 +868,8 @@ impl<P: ClapPlugin> Wrapper<P> {
             } else {
                 0
             })),
+            // DELTON FORK DELTA: mout-2
+            raw_sysex: AtomicRefCell::new(RawSysExList::new(P::RAW_SYSEX_CAPACITY)),
             // DELTON FORK DELTA: hmod-2
             raw_voice_modulation: AtomicRefCell::new(RawAutomation::new(
                 if P::RAW_PARAM_AUTOMATION {
@@ -1189,6 +1195,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             raw_modulation_guard: self.raw_modulation.borrow(),
             // DELTON FORK DELTA: hmod-2
             raw_voice_modulation_guard: self.raw_voice_modulation.borrow(),
+            // DELTON FORK DELTA: mout-2
+            raw_sysex_guard: self.raw_sysex.borrow(),
+            raw_sysex_sent: 0,
             transport,
             total_buffer_len: total_buffer_len as u32,
             current_sample_idx: current_sample_idx as u32,
@@ -1344,6 +1353,8 @@ impl<P: ClapPlugin> Wrapper<P> {
         if P::RAW_PARAM_AUTOMATION {
             self.clear_raw_points();
         }
+        // DELTON FORK DELTA: mout-2
+        self.raw_sysex.borrow_mut().clear();
 
         unsafe {
             let num_events = clap_call! { in_=>size(in_) };
@@ -1362,6 +1373,8 @@ impl<P: ClapPlugin> Wrapper<P> {
         if P::RAW_PARAM_AUTOMATION {
             self.sort_raw_points();
         }
+        // DELTON FORK DELTA: mout-2
+        self.raw_sysex.borrow_mut().sort_by_timing();
     }
 
     /// Similar to [`handle_in_events()`][Self::handle_in_events()], but will stop just before an
@@ -1393,6 +1406,8 @@ impl<P: ClapPlugin> Wrapper<P> {
         if P::RAW_PARAM_AUTOMATION {
             self.clear_raw_points();
         }
+        // DELTON FORK DELTA: mout-2
+        self.raw_sysex.borrow_mut().clear();
 
         let num_events = unsafe {
             clap_call! { in_=>size(in_) }
@@ -1420,6 +1435,8 @@ impl<P: ClapPlugin> Wrapper<P> {
                     if P::RAW_PARAM_AUTOMATION {
                         self.sort_raw_points();
                     }
+                    // DELTON FORK DELTA: mout-2
+                    self.raw_sysex.borrow_mut().sort_by_timing();
                     return Some(((*event).time as usize, event_idx as usize));
                 }
 
@@ -1437,6 +1454,8 @@ impl<P: ClapPlugin> Wrapper<P> {
         if P::RAW_PARAM_AUTOMATION {
             self.sort_raw_points();
         }
+        // DELTON FORK DELTA: mout-2
+        self.raw_sysex.borrow_mut().sort_by_timing();
         None
     }
 
@@ -1926,7 +1945,10 @@ impl<P: ClapPlugin> Wrapper<P> {
                 assert!(!event.buffer.is_null());
                 let sysex_buffer =
                     unsafe { std::slice::from_raw_parts(event.buffer, event.size as usize) };
-                if let Ok(note_event) = NoteEvent::from_midi(timing, sysex_buffer) {
+                // DELTON FORK DELTA: mout-2
+                if P::RAW_SYSEX_CAPACITY != 0 && sysex_buffer.first() == Some(&0xf0) {
+                    self.raw_sysex.borrow_mut().push(timing, sysex_buffer);
+                } else if let Ok(note_event) = NoteEvent::from_midi(timing, sysex_buffer) {
                     push_event(input_events, note_event);
                 };
             }
@@ -2631,6 +2653,10 @@ impl<P: ClapPlugin> Wrapper<P> {
                         // DELTON FORK DELTA: a null event queue must not expose the previous call's points.
                         } else if P::RAW_PARAM_AUTOMATION {
                             wrapper.clear_raw_points();
+                        }
+                        // DELTON FORK DELTA: mout-2
+                        if process.in_events.is_null() {
+                            wrapper.raw_sysex.borrow_mut().clear();
                         }
 
                         // After processing the events we now know where/if the block should be split, and

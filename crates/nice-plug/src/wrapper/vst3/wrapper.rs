@@ -1469,6 +1469,9 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                     if P::RAW_PARAM_AUTOMATION {
                         self.inner.raw_automation.borrow_mut().clear();
                     }
+                    // DELTON FORK DELTA: mout-2
+                    self.inner.raw_sysex.borrow_mut().clear();
+                    self.inner.raw_sysex_out.borrow_mut().clear();
 
                     // DELTON FORK DELTA: hpre-3b
                     let mut midi_preset_changes = self.inner.midi_preset_changes.borrow_mut();
@@ -1786,7 +1789,17 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                     let sysex_buffer = unsafe {
                                         std::slice::from_raw_parts(event.bytes, event.size as usize)
                                     };
-                                    if let Ok(note_event) = NoteEvent::from_midi(timing, sysex_buffer) {
+                                    // DELTON FORK DELTA: mout-2
+                                    if P::RAW_SYSEX_CAPACITY != 0
+                                        && sysex_buffer.first() == Some(&0xf0)
+                                    {
+                                        self.inner
+                                            .raw_sysex
+                                            .borrow_mut()
+                                            .push(timing, sysex_buffer);
+                                    } else if let Ok(note_event) =
+                                        NoteEvent::from_midi(timing, sysex_buffer)
+                                    {
                                         push_process_event(
                                             &mut process_events,
                                             ProcessEvent::NoteEvent(note_event),
@@ -1796,6 +1809,9 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                             }
                         }
                     }
+
+                    // DELTON FORK DELTA: mout-2
+                    self.inner.raw_sysex.borrow_mut().sort_by_timing();
 
                     let mut block_start = 0usize;
                     let mut block_end;
@@ -1893,6 +1909,18 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
                                     block_start as u32,
                                     block_end as u32,
                                 );
+                        }
+
+                        // DELTON FORK DELTA: mout-2
+                        if P::RAW_SYSEX_CAPACITY != 0
+                            && (P::SAMPLE_ACCURATE_AUTOMATION || is_cut_block)
+                            && !is_param_flush
+                        {
+                            self.inner.raw_sysex_window.borrow_mut().fill_rebased_window(
+                                &self.inner.raw_sysex.borrow(),
+                                block_start as u32,
+                                block_end as u32,
+                            );
                         }
 
                         let result = if is_param_flush {

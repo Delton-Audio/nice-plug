@@ -73,6 +73,8 @@ use crate::wrapper::util::buffer_management::BufferManager;
 use crate::wrapper::util::notice_flag::NoticeFlag;
 use crate::wrapper::util::process_wrapper;
 use crate::wrapper::util::raw_automation::RawAutomation;
+// DELTON FORK DELTA: mout-2
+use crate::wrapper::util::raw_sysex::RawSysExList;
 
 /// Apple's default `MaximumFramesPerSlice`.
 const DEFAULT_MAX_FRAMES: u32 = 1156;
@@ -546,6 +548,12 @@ pub(crate) struct Wrapper<P: AuPlugin> {
     // DELTON FORK DELTA: au-4b
     /// This block's input events, sorted, read by `next_event`. Capacity `event_capacity`.
     midi_in_block: AtomicRefCell<Vec<PluginNoteEvent<P>>>,
+    // DELTON FORK DELTA: mout-2
+    /// SysEx from `MusicDeviceSysEx`, any thread, moved to `raw_sysex_block` at the next render.
+    raw_sysex_in: Mutex<RawSysExList>,
+    // DELTON FORK DELTA: mout-2
+    /// The SysEx of the block being rendered.
+    raw_sysex_block: AtomicRefCell<RawSysExList>,
     // DELTON FORK DELTA: au-4b
     /// The host's MIDI output callback.
     midi_output: AtomicCell<MidiOutputCallback>,
@@ -680,7 +688,19 @@ impl<P: AuPlugin> Wrapper<P> {
         let (midi_out_capacity, midi_out_bytes_capacity) = if P::MIDI_OUTPUT == MidiConfig::None {
             (0, 0)
         } else {
-            (event_capacity, MIDI_OUT_BYTES)
+            // DELTON FORK DELTA: mout-2: SysEx has its own room beside the other MIDI
+            (event_capacity, MIDI_OUT_BYTES + P::RAW_SYSEX_CAPACITY)
+        };
+        // DELTON FORK DELTA: mout-2
+        let raw_sysex_capacity = if P::MIDI_INPUT == MidiConfig::None {
+            0
+        } else {
+            P::RAW_SYSEX_CAPACITY
+        };
+        // DELTON FORK DELTA: mout-2: a packet list has headers beside the bytes
+        let midi_out_list_bytes = match midi_out_bytes_capacity {
+            0 => 0,
+            bytes => bytes + 1024,
         };
 
         // DELTON FORK DELTA: au-4a
@@ -778,7 +798,10 @@ impl<P: AuPlugin> Wrapper<P> {
             midi_output: AtomicCell::new(MidiOutputCallback::default()),
             midi_out_block: AtomicRefCell::new(Vec::with_capacity(midi_out_capacity)),
             midi_out_bytes: AtomicRefCell::new(Vec::with_capacity(midi_out_bytes_capacity)),
-            midi_out_packets: AtomicRefCell::new(vec![0u64; midi_out_bytes_capacity / 8]),
+            midi_out_packets: AtomicRefCell::new(vec![0u64; midi_out_list_bytes / 8]),
+            // DELTON FORK DELTA: mout-2
+            raw_sysex_in: Mutex::new(RawSysExList::new(raw_sysex_capacity)),
+            raw_sysex_block: AtomicRefCell::new(RawSysExList::new(raw_sysex_capacity)),
 
             updated_state_sender,
             updated_state_receiver,
@@ -1124,6 +1147,8 @@ impl<P: AuPlugin> Wrapper<P> {
     pub(crate) fn reset(&self) -> OSStatus {
         // DELTON FORK DELTA: au-4b
         while self.midi_in.pop().is_some() {}
+        // DELTON FORK DELTA: mout-2
+        self.raw_sysex_in.lock().clear();
         // DELTON FORK DELTA: au-4c
         self.rendered_valid.store(false, Ordering::Release);
 
@@ -1183,7 +1208,14 @@ impl<P: AuPlugin> Wrapper<P> {
 
         // SAFETY: Non-null, and the caller guarantees `length` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data, length as usize) };
-        self.queue_midi_in(0, bytes);
+        // DELTON FORK DELTA: mout-2
+        if P::RAW_SYSEX_CAPACITY != 0 && bytes.first() == Some(&0xf0) {
+            if P::MIDI_INPUT != MidiConfig::None {
+                self.raw_sysex_in.lock().push(0, bytes);
+            }
+        } else {
+            self.queue_midi_in(0, bytes);
+        }
 
         NO_ERR
     }
@@ -2471,6 +2503,17 @@ impl<P: AuPlugin> Wrapper<P> {
             }
         }
 
+        // DELTON FORK DELTA: mout-2: a block whose messages another thread is adding leaves them
+        // to the next one
+        if let Ok(mut block) = self.raw_sysex_block.try_borrow_mut() {
+            block.clear();
+            if let Some(mut incoming) = self.raw_sysex_in.try_lock() {
+                block.extend_from(&incoming);
+                incoming.clear();
+            }
+            block.clamp_timing(frames);
+        }
+
         // Without a bypass parameter, a bypassed unit is a copy
         if self.bypassed.load(Ordering::Relaxed) && self.bypass_id.is_none() {
             buffers.copy_main_input_to_output(frames);
@@ -2537,6 +2580,9 @@ impl<P: AuPlugin> Wrapper<P> {
                 next_input: 0,
                 output_events,
                 output_bytes,
+                // DELTON FORK DELTA: mout-2
+                raw_sysex: self.raw_sysex_block.borrow(),
+                raw_sysex_sent: 0,
             };
 
             process_wrapper(|| plugin.process(created.main_buffer, &mut aux, &mut context))

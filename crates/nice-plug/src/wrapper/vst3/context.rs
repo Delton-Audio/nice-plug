@@ -37,6 +37,9 @@ use nice_plug_core::{
 use crate::wrapper::vst3::Vst3Plugin;
 // DELTON FORK DELTA
 use crate::wrapper::util::raw_automation::RawAutomation;
+// DELTON FORK DELTA: mout-2
+use crate::wrapper::util::raw_sysex::RawSysExList;
+use nice_plug_core::context::process::{RawSysEx, is_whole_sysex};
 use crate::wrapper::{
     util::clamp_output_event_timing, vst3::note_expressions::NoteExpressionController,
 };
@@ -73,6 +76,8 @@ pub(crate) struct WrapperProcessContext<'a, P: Vst3Plugin> {
     pub(super) input_events_guard: AtomicRefMut<'a, VecDeque<PluginNoteEvent<P>>>,
     // DELTON FORK DELTA
     pub(super) raw_automation_guard: AtomicRef<'a, RawAutomation>,
+    // DELTON FORK DELTA: mout-2
+    pub(super) raw_sysex_guard: AtomicRef<'a, RawSysExList>,
     pub(super) transport: Transport,
     pub(super) host_out_events: Option<ComRef<'a, IEventList>>,
     // used to clamp out of bounds events to the buffer's length.
@@ -157,6 +162,52 @@ impl<P: Vst3Plugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
 
     fn next_event(&mut self) -> Option<PluginNoteEvent<P>> {
         self.input_events_guard.pop_front()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex(&self) -> RawSysEx<'_> {
+        self.raw_sysex_guard.iter()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn raw_sysex_overflowed(&self) -> bool {
+        self.raw_sysex_guard.overflowed()
+    }
+
+    // DELTON FORK DELTA: mout-2
+    fn try_send_sysex(&mut self, timing: u32, bytes: &[u8]) -> bool {
+        if P::MIDI_OUTPUT == MidiConfig::None || !is_whole_sysex(bytes) {
+            return false;
+        }
+        let Some(host_out_events) = &self.host_out_events else {
+            return false;
+        };
+        let mut arena = self.inner.raw_sysex_out.borrow_mut();
+        let start = arena.len();
+        if bytes.len() > P::RAW_SYSEX_CAPACITY.saturating_sub(start) {
+            return false;
+        }
+        // Within the capacity, so the earlier events' bytes do not move
+        arena.extend_from_slice(bytes);
+
+        let mut event: Event = unsafe { mem::zeroed() };
+        event.sampleOffset = clamp_output_event_timing(
+            timing + self.current_sample_idx,
+            self.total_buffer_len,
+        ) as i32;
+        event.r#type = EventTypes_::kDataEvent as u16;
+        event.__field0.data = DataEvent {
+            size: bytes.len() as u32,
+            r#type: 0, // kMidiSysEx
+            bytes: arena[start..].as_ptr(),
+        };
+        // SAFETY: The event list is the host's, and the bytes stay until the next host block.
+        let added = unsafe { host_out_events.addEvent(&mut event) } == kResultOk;
+        if !added {
+            arena.truncate(start);
+        }
+
+        added
     }
 
     fn try_send_event(

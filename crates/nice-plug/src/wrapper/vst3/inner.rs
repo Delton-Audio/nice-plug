@@ -57,6 +57,8 @@ use crate::wrapper::util::hash_param_id;
 use crate::wrapper::util::notice_flag::NoticeFlag;
 // DELTON FORK DELTA
 use crate::wrapper::util::raw_automation::RawAutomation;
+// DELTON FORK DELTA: mout-2
+use crate::wrapper::util::raw_sysex::RawSysExList;
 use crate::wrapper::vst3::Vst3Plugin;
 #[cfg(feature = "editor")]
 use crate::wrapper::vst3::context::WrapperGuiContext;
@@ -237,6 +239,14 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     pub raw_automation: AtomicRefCell<RawAutomation>,
     // DELTON FORK DELTA
     pub raw_automation_window: AtomicRefCell<RawAutomation>,
+    // DELTON FORK DELTA: mout-2
+    pub raw_sysex: AtomicRefCell<RawSysExList>,
+    // DELTON FORK DELTA: mout-2
+    pub raw_sysex_window: AtomicRefCell<RawSysExList>,
+    // DELTON FORK DELTA: mout-2
+    /// The bytes of the SysEx sent in this host block: the events point into it, so it is only
+    /// cleared at the next one. Never grows.
+    pub raw_sysex_out: AtomicRefCell<Vec<u8>>,
     /// The plugin is able to restore state through a method on the `GuiContext`. To avoid changing
     /// parameters mid-processing and running into garbled data if the host also tries to load state
     /// at the same time the restoring happens at the end of each processing call. If this zero
@@ -707,6 +717,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                     0
                 },
             )),
+            // DELTON FORK DELTA: mout-2
+            raw_sysex: AtomicRefCell::new(RawSysExList::new(P::RAW_SYSEX_CAPACITY)),
+            raw_sysex_window: AtomicRefCell::new(RawSysExList::new(P::RAW_SYSEX_CAPACITY)),
+            raw_sysex_out: AtomicRefCell::new(Vec::with_capacity(P::RAW_SYSEX_CAPACITY)),
             updated_state_sender,
             updated_state_receiver,
 
@@ -854,6 +868,17 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                 self.raw_automation_window.borrow()
             } else {
                 self.raw_automation.borrow()
+            },
+            // DELTON FORK DELTA: mout-2
+            raw_sysex_guard: if P::SAMPLE_ACCURATE_AUTOMATION
+                || self
+                    .current_buffer_config
+                    .load()
+                    .is_some_and(|config| total_buffer_len > config.max_buffer_size as usize)
+            {
+                self.raw_sysex_window.borrow()
+            } else {
+                self.raw_sysex.borrow()
             },
             transport,
             host_out_events,

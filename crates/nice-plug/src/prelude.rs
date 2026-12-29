@@ -26,8 +26,8 @@ pub use crate::context::activate::ActivateContext;
 pub use crate::context::gui::{AsyncExecutor, GuiContextInner, ParamSetter};
 // DELTON FORK DELTA: au-4a
 pub use crate::context::process::{
-    AudioWorkgroup, ParamAutomationPoint, ParamModulationPoint, ProcessContext, Transport,
-    VoiceModulationPoint,
+    AudioWorkgroup, ParamAutomationPoint, ParamModulationPoint, ProcessContext, RawSysEx,
+    Transport, VoiceModulationPoint,
 };
 pub use crate::context::remote_controls::{
     RemoteControlsContext, RemoteControlsPage, RemoteControlsSection,
