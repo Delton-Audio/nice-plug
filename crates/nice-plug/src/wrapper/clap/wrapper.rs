@@ -1730,26 +1730,25 @@ impl<P: ClapPlugin> Wrapper<P> {
                 }
 
                 // DELTON FORK DELTA: hmod-1
-                if P::RAW_PARAM_AUTOMATION {
-                    if let Some(&ptr) = self.param_by_hash.get(&event.param_id)
-                        && event.amount.is_finite()
-                    {
-                        // SAFETY: the pointer belongs to the plugin's `Params`, which the wrapper
-                        // keeps alive.
-                        let point = unsafe {
-                            ParamModulationPoint {
-                                timing,
-                                param: ptr,
-                                normalized_offset: clap_value_to_normalized(
-                                    event.amount,
-                                    ptr.step_count(),
-                                ),
-                                previous_normalized_offset: ptr.modulation_offset(),
-                                normalized_value: ptr.unmodulated_normalized_value(),
-                            }
-                        };
-                        self.raw_modulation.borrow_mut().push(point);
-                    }
+                if P::RAW_PARAM_AUTOMATION
+                    && let Some(&ptr) = self.param_by_hash.get(&event.param_id)
+                    && event.amount.is_finite()
+                {
+                    // SAFETY: the pointer belongs to the plugin's `Params`, which the wrapper
+                    // keeps alive.
+                    let point = unsafe {
+                        ParamModulationPoint {
+                            timing,
+                            param: ptr,
+                            normalized_offset: clap_value_to_normalized(
+                                event.amount,
+                                ptr.step_count(),
+                            ),
+                            previous_normalized_offset: ptr.modulation_offset(),
+                            normalized_value: ptr.unmodulated_normalized_value(),
+                        }
+                    };
+                    self.raw_modulation.borrow_mut().push(point);
                 }
 
                 self.update_plain_value_by_hash(
