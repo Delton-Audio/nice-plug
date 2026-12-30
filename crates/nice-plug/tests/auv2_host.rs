@@ -38,6 +38,8 @@ use objc2_audio_toolbox::{AudioUnit, AudioUnitAddPropertyListener};
 use objc2_audio_toolbox::{
     kAudioUnitErr_PropertyNotWritable, kAudioUnitProperty_RenderContextObserver,
 };
+// DELTON FORK DELTA: tinfo-1
+use objc2_audio_toolbox::{kAudioUnitErr_PropertyNotInUse, kAudioUnitProperty_ContextName};
 // DELTON FORK DELTA: au-4b
 use objc2_audio_toolbox::{
     kAudioUnitProperty_MIDIOutputCallback, kAudioUnitProperty_MIDIOutputCallbackInfo,
@@ -89,6 +91,9 @@ impl Default for TestGainParams {
 /// `mode` at this value marks the unit of the workgroup test, the only one whose `process`
 /// records (no other test sets it; libtest runs the rendering tests in parallel).
 const RECORD_WORKGROUP_MODE: i32 = 3;
+// DELTON FORK DELTA: tinfo-1
+/// The names the sink was told. Only the context-name test sets one.
+static TRACK_NAMES: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
 // DELTON FORK DELTA: au-4a
 static SEEN_WORKGROUP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
@@ -130,6 +135,14 @@ impl Plugin for TestGain {
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    // DELTON FORK DELTA: tinfo-1
+    fn track_info_sink(&mut self) -> Option<TrackInfoSink> {
+        Some(Arc::new(|info| {
+            let name = info.track_name().map(str::to_owned);
+            TRACK_NAMES.lock().unwrap().push(name);
+        }))
     }
 
     fn activate(
@@ -1015,4 +1028,45 @@ fn effect_without_midi_has_no_midi_properties() {
         };
         assert_eq!(status, kAudioUnitErr_InvalidProperty, "property {id}");
     }
+}
+
+// DELTON FORK DELTA: tinfo-1
+#[test]
+fn the_context_name_is_kept_and_told() {
+    let unit = Unit::new();
+    let get = || {
+        let (status, name) =
+            unit.get::<*const CFString>(kAudioUnitProperty_ContextName, kAudioUnitScope_Global, 0);
+        // The caller releases the reference it is given
+        let name = NonNull::new(name.cast_mut())
+            .filter(|_| status == 0)
+            .map(|name| unsafe { CFRetained::from_raw(name) }.to_string());
+        (status, name)
+    };
+    let set = |name: Option<&str>| {
+        let name = name.map(CFString::from_str);
+        let pointer: *const CFString = name.as_deref().map_or(ptr::null(), ptr::from_ref);
+        unit.set(
+            kAudioUnitProperty_ContextName,
+            kAudioUnitScope_Global,
+            0,
+            &pointer,
+        )
+    };
+    let told = || std::mem::take(&mut *TRACK_NAMES.lock().unwrap());
+
+    assert_eq!(get(), (kAudioUnitErr_PropertyNotInUse, None));
+    assert_eq!(set(Some("Bass")), 0);
+    assert_eq!(get(), (0, Some("Bass".to_owned())));
+    assert_eq!(told(), [Some("Bass".to_owned())]);
+    assert_eq!(set(Some("Bass")), 0);
+    assert_eq!(told(), []);
+    // An empty string is no name; the host still reads back what it set
+    assert_eq!(set(Some("")), 0);
+    assert_eq!(get(), (0, Some(String::new())));
+    assert_eq!(told(), [None]);
+    assert_eq!(set(Some("Keys")), 0);
+    assert_eq!(set(None), 0);
+    assert_eq!(get(), (kAudioUnitErr_PropertyNotInUse, None));
+    assert_eq!(told(), [Some("Keys".to_owned()), None]);
 }

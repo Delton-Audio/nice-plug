@@ -30,7 +30,9 @@ use nice_plug_core::host_notices::{HostNoticeSink, HostNotices};
 use nice_plug_core::midi::{MidiConfig, NoteEvent, PluginNoteEvent};
 use nice_plug_core::params::internals::ParamPtr;
 use nice_plug_core::params::{ParamFlags, Params};
+// DELTON FORK DELTA: tinfo-1
 use nice_plug_core::plugin::{PluginState, ProcessStatus, TaskExecutor};
+use nice_plug_core::plugin::{TrackInfo, TrackInfoSink};
 use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -40,7 +42,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use try_lock::TryLock;
 
@@ -319,6 +321,8 @@ enum Prop {
     RenderQuality,
     OfflineRender,
     Private,
+    // DELTON FORK DELTA: tinfo-1
+    ContextName,
     // DELTON FORK DELTA: au-4a
     RenderContextObserver,
     // DELTON FORK DELTA: au-4b
@@ -378,6 +382,8 @@ impl Prop {
             kAudioUnitProperty_RenderQuality => Prop::RenderQuality,
             kAudioUnitProperty_OfflineRender => Prop::OfflineRender,
             PRIVATE_WRAPPER_PROPERTY => Prop::Private,
+            // DELTON FORK DELTA: tinfo-1
+            kAudioUnitProperty_ContextName => Prop::ContextName,
             // DELTON FORK DELTA: au-4a
             kAudioUnitProperty_RenderContextObserver => Prop::RenderContextObserver,
             // DELTON FORK DELTA: au-4b
@@ -425,6 +431,8 @@ impl Prop {
                 | Prop::OfflineRender
                 // DELTON FORK DELTA: au-4b
                 | Prop::MidiOutputCallback
+                // DELTON FORK DELTA: tinfo-1
+                | Prop::ContextName
         )
     }
 }
@@ -513,6 +521,12 @@ pub(crate) struct Wrapper<P: AuPlugin> {
     /// `ShouldAllocateBuffer` for the input and output scope.
     should_allocate: [AtomicU32; 2],
     pub(super) present_preset_name: Mutex<String>,
+    // DELTON FORK DELTA: tinfo-1
+    /// What the host last set as `ContextName`, `None` before it set one.
+    context_name: Mutex<Option<String>>,
+    track_info_sink: OnceLock<TrackInfoSink>,
+    /// What was last handed out, so that the same name again calls nobody.
+    current_track_info: Mutex<TrackInfo>,
     last_render_error: AtomicI32,
     last_logged_error: AtomicUsize,
     last_process_status: AtomicCell<ProcessStatus>,
@@ -763,6 +777,10 @@ impl<P: AuPlugin> Wrapper<P> {
             bypassed: AtomicBool::new(false),
             should_allocate: [AtomicU32::new(1), AtomicU32::new(1)],
             present_preset_name: Mutex::new(String::from("Untitled")),
+            // DELTON FORK DELTA: tinfo-1
+            context_name: Mutex::new(None),
+            track_info_sink: OnceLock::new(),
+            current_track_info: Mutex::new(TrackInfo::default()),
             last_render_error: AtomicI32::new(NO_ERR),
             last_logged_error: AtomicUsize::new(0),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
@@ -823,6 +841,11 @@ impl<P: AuPlugin> Wrapper<P> {
             .attach_host_notices(HostNotices::new(Arc::new(AuHostNotices {
                 wrapper: GatedWeak::new(Arc::downgrade(&wrapper), wrapper.lifetime_gate.clone()),
             })));
+
+        // DELTON FORK DELTA: tinfo-1
+        if let Some(sink) = wrapper.plugin.try_lock().unwrap().track_info_sink() {
+            let _ = wrapper.track_info_sink.set(sink);
+        }
 
         // The editor also needs to be initialized late so the async executor can work
         // DELTON FORK DELTA: au-2
@@ -1560,6 +1583,8 @@ impl<P: AuPlugin> Wrapper<P> {
             Prop::MakeConnection => size_of::<AudioUnitConnection>(),
             Prop::HostCallbacks => size_of::<HostCallbackInfo>(),
             Prop::FactoryPresets | Prop::ElementName | Prop::Private => size_of::<*const c_void>(),
+            // DELTON FORK DELTA: tinfo-1
+            Prop::ContextName => size_of::<*const c_void>(),
             // DELTON FORK DELTA: au-4a
             Prop::RenderContextObserver => size_of::<*const c_void>(),
             // DELTON FORK DELTA: au-4b
@@ -1641,6 +1666,27 @@ impl<P: AuPlugin> Wrapper<P> {
             mChannelsPerFrame: format.channels,
             mBitsPerChannel: 32,
             mReserved: 0,
+        }
+    }
+
+    // DELTON FORK DELTA: tinfo-1
+    /// Hands `info` to the plugin and the editor if it is news. Main thread.
+    fn publish_track_info(&self, info: TrackInfo) {
+        {
+            let mut current = self.current_track_info.lock();
+            if *current == info {
+                return;
+            }
+            *current = info.clone();
+        }
+        if let Some(sink) = self.track_info_sink.get() {
+            sink(info);
+        }
+        #[cfg(feature = "editor")]
+        if let Some(editor) = self.editor.borrow().as_ref() {
+            // The latest, should the sink have led to a newer one
+            let latest = self.current_track_info.lock().clone();
+            editor.lock().track_info_updated(latest);
         }
     }
 
@@ -1925,6 +1971,14 @@ impl<P: AuPlugin> Wrapper<P> {
                 None => return kAudioUnitErr_InvalidProperty,
             },
             Prop::RenderQuality => put!(RENDER_QUALITY),
+            // DELTON FORK DELTA: tinfo-1: a new reference the host releases, as AUBase gives;
+            // and AUBase's error while no name was set
+            Prop::ContextName => match self.context_name.lock().as_deref() {
+                Some(name) => {
+                    put!(CFRetained::into_raw(CFString::from_str(name)).as_ptr() as *const c_void)
+                }
+                None => return kAudioUnitErr_PropertyNotInUse,
+            },
             Prop::OfflineRender => {
                 put!((self.current_process_mode.load() == ProcessMode::Offline) as u32)
             }
@@ -2173,6 +2227,14 @@ impl<P: AuPlugin> Wrapper<P> {
                         0,
                     );
                 }
+            }
+            // DELTON FORK DELTA: tinfo-1
+            Prop::ContextName => {
+                let name = take!(*const CFString);
+                // SAFETY: A non-null value is a CFString the host owns for this call.
+                let name = (!name.is_null()).then(|| unsafe { &*name }.to_string());
+                *self.context_name.lock() = name.clone();
+                self.publish_track_info(TrackInfo::default().with_name(name));
             }
             Prop::PresentPreset => {
                 let preset = take!(AUPreset);
@@ -2866,30 +2928,6 @@ impl<P: AuPlugin> Wrapper<P> {
         self.notify_parameter_event(AudioUnitEventType::ParameterValueChange, hash);
     }
 
-    /// Tell the host's listeners about a gesture or a value change of one parameter.
-    pub(super) fn notify_parameter_event(&self, event_type: AudioUnitEventType, hash: u32) {
-        let event = AudioUnitEvent {
-            event_type,
-            argument: AudioUnitEventArgument {
-                parameter: AudioUnitParameter {
-                    mAudioUnit: self.unit.0,
-                    mParameterID: hash,
-                    mScope: kAudioUnitScope_Global,
-                    mElement: 0,
-                },
-            },
-        };
-
-        // SAFETY: A null listener and object tell every listener, including the host's. The event
-        // outlives the call.
-        let status = unsafe { AUEventListenerNotify(ptr::null_mut(), ptr::null_mut(), &event) };
-        crate::nice_debug_assert!(
-            status == NO_ERR,
-            "AUEventListenerNotify failed with status {}",
-            status
-        );
-    }
-
     /// Run `f` on the open editor, if there is one. Does nothing if there is none, if the slot is
     /// busy (an editor call is further up the stack), or if the slot belongs to another thread.
     fn with_open_editor(&self, f: impl FnOnce(&EditorSlot<P>)) {
@@ -3113,10 +3151,7 @@ impl<P: AuPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
                 // this raises it again and posts a new task
                 self.param_values_notice.take();
                 for entry in &self.table.entries {
-                    self.notify_parameter_event(
-                        AudioUnitEventType::ParameterValueChange,
-                        entry.id,
-                    );
+                    self.notify_parameter_event(AudioUnitEventType::ParameterValueChange, entry.id);
                 }
             }
             // DELTON FORK DELTA: au-2
@@ -3135,6 +3170,30 @@ impl<P: AuPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
 }
 
 impl<P: AuPlugin> Wrapper<P> {
+    /// Tell the host's listeners about a gesture or a value change of one parameter.
+    pub(super) fn notify_parameter_event(&self, event_type: AudioUnitEventType, hash: u32) {
+        let event = AudioUnitEvent {
+            event_type,
+            argument: AudioUnitEventArgument {
+                parameter: AudioUnitParameter {
+                    mAudioUnit: self.unit.0,
+                    mParameterID: hash,
+                    mScope: kAudioUnitScope_Global,
+                    mElement: 0,
+                },
+            },
+        };
+
+        // SAFETY: A null listener and object tell every listener, including the host's. The event
+        // outlives the call.
+        let status = unsafe { AUEventListenerNotify(ptr::null_mut(), ptr::null_mut(), &event) };
+        crate::nice_debug_assert!(
+            status == NO_ERR,
+            "AUEventListenerNotify failed with status {}",
+            status
+        );
+    }
+
     /// Called by `Close` before the host's strong reference is dropped: no off-thread path may be
     /// left holding an upgraded reference, or it would drop the wrapper on its own thread.
     // DELTON FORK DELTA: npgate-1

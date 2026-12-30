@@ -18,9 +18,9 @@ use nice_plug_core::midi::{MidiConfig, PluginNoteEvent};
 use nice_plug_core::note_names::{NoteName, NoteNames, name_for_key};
 use nice_plug_core::params::internals::ParamPtr;
 use nice_plug_core::params::{ParamFlags, Params};
-#[cfg(feature = "editor")]
-use nice_plug_core::plugin::TrackInfo;
+// DELTON FORK DELTA: tinfo-1
 use nice_plug_core::plugin::{Plugin, PluginState, ProcessStatus, TaskExecutor};
+use nice_plug_core::plugin::{TrackInfo, TrackInfoSink};
 use parking_lot::Mutex;
 #[cfg(feature = "editor")]
 use parking_lot::RwLock;
@@ -201,8 +201,9 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     /// The most recently reported track information. Hosts may send partial updates (e.g.
     /// Ableton), so this is used to merge successive [`IInfoListener::setChannelContextInfos()`]
     /// calls.
-    #[cfg(feature = "editor")]
+    // DELTON FORK DELTA: tinfo-1, with or without the editor
     pub current_track_info: AtomicRefCell<TrackInfo>,
+    pub track_info_sink: OnceLock<TrackInfoSink>,
 
     /// The last process status returned by the plugin. This is used for tail handling.
     pub last_process_status: AtomicCell<ProcessStatus>,
@@ -517,6 +518,28 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         )
     }
 
+    // DELTON FORK DELTA: tinfo-1
+    /// Hands `info` to the plugin and the editor if it is news. No borrow of the track's state is
+    /// held while they run. Main thread.
+    pub fn publish_track_info(&self, info: TrackInfo) {
+        {
+            let mut current = self.current_track_info.borrow_mut();
+            if *current == info {
+                return;
+            }
+            *current = info.clone();
+        }
+        if let Some(sink) = self.track_info_sink.get() {
+            sink(info);
+        }
+        #[cfg(feature = "editor")]
+        if let Some(editor) = self.editor.borrow().as_ref() {
+            // The latest, should the sink have led to a newer one
+            let latest = self.current_track_info.borrow().clone();
+            editor.lock().track_info_updated(latest);
+        }
+    }
+
     #[allow(unused_unsafe)]
     pub fn new() -> Arc<Self> {
         let mut plugin = P::default();
@@ -690,8 +713,9 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             ),
             current_buffer_config: AtomicCell::new(None),
             current_process_mode: AtomicCell::new(ProcessMode::Realtime),
-            #[cfg(feature = "editor")]
+            // DELTON FORK DELTA: tinfo-1
             current_track_info: AtomicRefCell::new(TrackInfo::default()),
+            track_info_sink: OnceLock::new(),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
             current_latency: AtomicU32::new(0),
             // This is initialized just before calling `Plugin::activate()` so that during the
@@ -767,6 +791,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         // DELTON FORK DELTA: keylab-1
         if let Some(note_names) = wrapper.plugin.try_lock().unwrap().note_names() {
             let _ = wrapper.note_names.set(note_names);
+        }
+        // DELTON FORK DELTA: tinfo-1
+        if let Some(sink) = wrapper.plugin.try_lock().unwrap().track_info_sink() {
+            let _ = wrapper.track_info_sink.set(sink);
         }
 
         // The editor also needs to be initialized later so the Async executor can work.
@@ -1281,6 +1309,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
     /// unsaved changes (`IComponentHandler2::setDirty`). Called from the GUI thread, like the
     /// other `GuiContext` calls. Does nothing without a component handler, or if the handler is
     /// not an `IComponentHandler2`.
+    #[cfg_attr(not(feature = "editor"), allow(dead_code))]
     pub fn mark_state_dirty(&self) {
         if let Some(handler) = &*self.component_handler.borrow()
             && let Some(handler2) = handler.cast::<IComponentHandler2>()

@@ -48,10 +48,11 @@ use clap_sys::ext::render::{
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
 use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_plugin_tail};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
-use clap_sys::ext::track_info::CLAP_EXT_TRACK_INFO;
-#[cfg(feature = "editor")]
+// DELTON FORK DELTA: tinfo-1, with or without the editor
 use clap_sys::ext::track_info::{
-    CLAP_TRACK_INFO_HAS_TRACK_COLOR, CLAP_TRACK_INFO_HAS_TRACK_NAME, clap_host_track_info,
+    CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT, CLAP_TRACK_INFO_HAS_AUDIO_CHANNEL,
+    CLAP_TRACK_INFO_HAS_TRACK_COLOR, CLAP_TRACK_INFO_HAS_TRACK_NAME, CLAP_TRACK_INFO_IS_FOR_BUS,
+    CLAP_TRACK_INFO_IS_FOR_MASTER, CLAP_TRACK_INFO_IS_FOR_RETURN_TRACK, clap_host_track_info,
     clap_plugin_track_info, clap_track_info,
 };
 use clap_sys::ext::voice_info::{
@@ -74,8 +75,10 @@ use nice_plug_core::audio_setup::{AudioIOLayout, AuxiliaryBuffers, BufferConfig,
 #[cfg(feature = "editor")]
 use nice_plug_core::context::gui::GuiContext;
 // DELTON FORK DELTA
+use crate::wrapper::util::whole_bars_since;
 use nice_plug_core::context::process::{
-    ParamAutomationPoint, ParamModulationPoint, Transport, VoiceModulationPoint,
+    CLAP_TRANSPORT_DELTON_NO_PREROLL, ParamAutomationPoint, ParamModulationPoint, Transport,
+    VoiceModulationPoint,
 };
 #[cfg(feature = "editor")]
 use nice_plug_core::editor::{Editor, OffscreenEditor, SpawnedEditor};
@@ -98,8 +101,10 @@ use nice_plug_core::note_names::{NoteName, NoteNames};
 use nice_plug_core::params::internals::ParamPtr;
 use nice_plug_core::params::{ParamFlags, Params};
 use nice_plug_core::plugin::{Plugin, PluginState, ProcessStatus, TaskExecutor};
-#[cfg(feature = "editor")]
-use nice_plug_core::plugin::{TrackColor, TrackInfo};
+// DELTON FORK DELTA: tinfo-1
+use nice_plug_core::plugin::{
+    CLAP_TRACK_INFO_DELTON_NO_KIND, TrackColor, TrackFlags, TrackInfo, TrackInfoSink,
+};
 use parking_lot::Mutex;
 #[cfg(feature = "editor")]
 use std::borrow::Borrow;
@@ -374,14 +379,12 @@ pub struct Wrapper<P: ClapPlugin> {
 
     clap_plugin_tail: clap_plugin_tail,
 
-    #[cfg(feature = "editor")]
+    // DELTON FORK DELTA: tinfo-1
     clap_plugin_track_info: clap_plugin_track_info,
-    #[cfg(feature = "editor")]
     host_track_info: AtomicRefCell<Option<ClapPtr<clap_host_track_info>>>,
-    /// The most recently reported track information. Hosts may send partial updates, so this is used
-    /// to merge successive track info queries.
-    #[cfg(feature = "editor")]
+    /// What was last handed out, so that the same information again calls nobody.
     current_track_info: AtomicRefCell<TrackInfo>,
+    track_info_sink: AtomicRefCell<Option<TrackInfoSink>>,
 
     clap_plugin_voice_info: clap_plugin_voice_info,
     host_voice_info: AtomicRefCell<Option<ClapPtr<clap_host_voice_info>>>,
@@ -1024,14 +1027,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                 get: Some(Self::ext_tail_get),
             },
 
-            #[cfg(feature = "editor")]
+            // DELTON FORK DELTA: tinfo-1
             clap_plugin_track_info: clap_plugin_track_info {
                 changed: Some(Self::ext_track_info_changed),
             },
-            #[cfg(feature = "editor")]
             host_track_info: AtomicRefCell::new(None),
-            #[cfg(feature = "editor")]
             current_track_info: AtomicRefCell::new(TrackInfo::default()),
+            track_info_sink: AtomicRefCell::new(None),
 
             clap_plugin_voice_info: clap_plugin_voice_info {
                 get: Some(Self::ext_voice_info_get),
@@ -1091,6 +1093,9 @@ impl<P: ClapPlugin> Wrapper<P> {
         *wrapper.host_presets.borrow_mut() = wrapper.plugin.try_lock().unwrap().host_presets();
         // DELTON FORK DELTA: keylab-1
         *wrapper.note_names.borrow_mut() = wrapper.plugin.try_lock().unwrap().note_names();
+        // DELTON FORK DELTA: tinfo-1
+        *wrapper.track_info_sink.borrow_mut() =
+            wrapper.plugin.try_lock().unwrap().track_info_sink();
 
         // The `clap_plugin::plugin_data` field needs to point to this wrapper so we can access it
         // from the vtable functions
@@ -2063,58 +2068,82 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
     }
 
-    /// Query the host for the current track information and notify the plugin if anything changed.
-    #[cfg(feature = "editor")]
+    // DELTON FORK DELTA: tinfo-1
+    /// CLAP's answer is a whole one: what it does not flag is not there (any more). Main thread.
     fn update_track_info_from_host(&self) {
-        let host_track_info = self.host_track_info.borrow();
-        let Some(host_track_info) = host_track_info.as_ref() else {
-            return;
-        };
-
-        let editor = self.editor.borrow();
-        let Some(editor) = editor.as_ref() else {
-            return;
-        };
-
-        permit_alloc(|| {
-            let mut clap_info: clap_track_info = unsafe { mem::zeroed() };
+        let mut clap_info: clap_track_info = unsafe { mem::zeroed() };
+        {
+            let host_track_info = self.host_track_info.borrow();
+            let Some(host_track_info) = host_track_info.as_ref() else {
+                return;
+            };
             let success = unsafe_clap_call! {
                 host_track_info=>get(&*self.host_callback, &mut clap_info)
             };
             if !success {
                 return;
             }
+        }
 
-            let mut current_track_info = self.current_track_info.borrow_mut();
-            let mut name = current_track_info.name().to_owned();
-            let mut color = current_track_info.color();
-
-            if clap_info.flags & CLAP_TRACK_INFO_HAS_TRACK_NAME != 0 {
-                let name_bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        clap_info.name.as_ptr().cast::<u8>(),
-                        clap_sys::string_sizes::CLAP_NAME_SIZE,
-                    )
-                };
-                if let Ok(cstr) = CStr::from_bytes_until_nul(name_bytes) {
-                    name = cstr.to_string_lossy().into_owned()
-                } // Else there is no null terminator. In this case we do nothing with the name.
-            }
-
-            if clap_info.flags & CLAP_TRACK_INFO_HAS_TRACK_COLOR != 0 {
-                color = Some(TrackColor::new(
+        permit_alloc(|| {
+            let has = |flag: u64| clap_info.flags & flag != 0;
+            let name_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    clap_info.name.as_ptr().cast::<u8>(),
+                    clap_sys::string_sizes::CLAP_NAME_SIZE,
+                )
+            };
+            // A name without a null terminator is no name
+            let name = has(CLAP_TRACK_INFO_HAS_TRACK_NAME)
+                .then(|| CStr::from_bytes_until_nul(name_bytes).ok())
+                .flatten()
+                .map(|name| name.to_string_lossy().into_owned());
+            let color = has(CLAP_TRACK_INFO_HAS_TRACK_COLOR).then(|| {
+                TrackColor::new(
                     clap_info.color.red,
                     clap_info.color.green,
                     clap_info.color.blue,
                     clap_info.color.alpha,
-                ));
-            }
-
-            let track_info = TrackInfo::new(name, color);
-            *current_track_info = track_info.clone();
-
-            editor.lock().track_info_updated(track_info);
+                )
+            });
+            let audio_channels = has(CLAP_TRACK_INFO_HAS_AUDIO_CHANNEL)
+                .then(|| u32::try_from(clap_info.audio_channel_count).ok())
+                .flatten();
+            let kind = (!has(CLAP_TRACK_INFO_DELTON_NO_KIND)).then(|| TrackFlags {
+                return_track: has(CLAP_TRACK_INFO_IS_FOR_RETURN_TRACK),
+                bus: has(CLAP_TRACK_INFO_IS_FOR_BUS),
+                master: has(CLAP_TRACK_INFO_IS_FOR_MASTER),
+            });
+            self.publish_track_info(
+                TrackInfo::default()
+                    .with_name(name)
+                    .with_color(color)
+                    .with_audio_channels(audio_channels)
+                    .with_flags(kind),
+            );
         });
+    }
+
+    // DELTON FORK DELTA: tinfo-1
+    /// Hands `info` to the plugin and the editor if it is news. No borrow of the track's state is
+    /// held while they run, so a host that calls `changed` from inside one of them is answered.
+    fn publish_track_info(&self, info: TrackInfo) {
+        {
+            let mut current = self.current_track_info.borrow_mut();
+            if *current == info {
+                return;
+            }
+            *current = info.clone();
+        }
+        if let Some(sink) = self.track_info_sink.borrow().as_ref() {
+            sink(info);
+        }
+        #[cfg(feature = "editor")]
+        if let Some(editor) = self.editor.borrow().as_ref() {
+            // The latest, should the sink have led to a newer one
+            let latest = self.current_track_info.borrow().clone();
+            editor.lock().track_info_updated(latest);
+        }
     }
 
     /// Immediately set the plugin state. Returns `false` if the deserialization failed. The plugin
@@ -2221,12 +2250,18 @@ impl<P: ClapPlugin> Wrapper<P> {
                     >(
                         &wrapper.host_callback, CLAP_EXT_GUI
                     );
-
-                    *wrapper.host_track_info.borrow_mut() = query_host_extension::<clap_host_track_info>(
-                        &wrapper.host_callback,
-                        CLAP_EXT_TRACK_INFO,
-                    );
                 }
+                // DELTON FORK DELTA: tinfo-1
+                *wrapper.host_track_info.borrow_mut() = query_host_extension::<clap_host_track_info>(
+                    &wrapper.host_callback,
+                    CLAP_EXT_TRACK_INFO,
+                )
+                .or_else(|| {
+                    query_host_extension::<clap_host_track_info>(
+                        &wrapper.host_callback,
+                        CLAP_EXT_TRACK_INFO_COMPAT,
+                    )
+                });
                 *wrapper.host_latency.borrow_mut() =
                     query_host_extension::<clap_host_latency>(&wrapper.host_callback, CLAP_EXT_LATENCY);
                 *wrapper.host_params.borrow_mut() =
@@ -2263,7 +2298,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                 );
             }
 
-            #[cfg(feature = "editor")]
+            // DELTON FORK DELTA: tinfo-1
             wrapper.update_track_info_from_host();
 
             true
@@ -2814,8 +2849,11 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                             transport.playing = context.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
                             transport.recording = context.flags & CLAP_TRANSPORT_IS_RECORDING != 0;
+                            // DELTON FORK DELTA: tinfo-1: a proxy host that was not told says so
                             transport.preroll_active =
-                                Some(context.flags & CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL != 0);
+                                (context.flags & CLAP_TRANSPORT_DELTON_NO_PREROLL == 0).then_some(
+                                    context.flags & CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL != 0,
+                                );
                             if context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0 {
                                 transport.tempo_inc = Some(context.tempo_inc);
                                 if elapsed > 0 {
@@ -2859,20 +2897,29 @@ impl<P: ClapPlugin> Wrapper<P> {
                                     transport.pos_seconds = Some(seconds);
                                 }
                             }
-                            // TODO: CLAP does not mention whether this is behind a flag or not
-                            if elapsed > 0 {
-                                transport.bar_start_pos_beats = match transport.bar_start_pos_beats() {
-                                    Some(updated) => Some(updated),
-                                    None => Some(context.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64),
+                            // DELTON FORK DELTA: tinfo-1: the bar start and number are in the
+                            // beats timeline, so they are absent without it. A piece after the
+                            // first moves both on from what the host said, by whole bars: bars
+                            // need not sit on multiples of the bar length counted from beat 0.
+                            if context.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE != 0 {
+                                let bar_start = (context.bar_start != i64::MIN).then_some(
+                                    context.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64,
+                                );
+                                let bar_number =
+                                    (context.bar_number != i32::MIN).then_some(context.bar_number);
+                                let bars = if elapsed > 0 {
+                                    whole_bars_since(&transport, bar_start)
+                                } else {
+                                    None
                                 };
-                                transport.bar_number = match transport.bar_number() {
-                                    Some(updated) => Some(updated),
-                                    None => Some(context.bar_number),
-                                };
-                            } else {
-                                transport.bar_start_pos_beats =
-                                    Some(context.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64);
-                                transport.bar_number = Some(context.bar_number);
+                                transport.bar_start_pos_beats = bar_start;
+                                transport.bar_number = bar_number;
+                                if let Some((bars, bar_length)) = bars {
+                                    transport.bar_start_pos_beats =
+                                        bar_start.map(|start| start + bars * bar_length);
+                                    transport.bar_number = bar_number
+                                        .map(|number| number.saturating_add(bars as i32));
+                                }
                             }
                             // TODO: They also aren't very clear about this, but presumably if the loop is
                             //       active and the corresponding song transport information is available then
@@ -3057,12 +3104,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                 &wrapper.clap_plugin_render as *const _ as *const c_void
             } else if id == CLAP_EXT_STATE {
                 &wrapper.clap_plugin_state as *const _ as *const c_void
-            } else if id == CLAP_EXT_TRACK_INFO {
-                #[cfg(not(feature = "editor"))]
-                return std::ptr::null();
-
-                #[cfg(feature = "editor")]
-                return &wrapper.clap_plugin_track_info as *const _ as *const c_void;
+            } else if id == CLAP_EXT_TRACK_INFO || id == CLAP_EXT_TRACK_INFO_COMPAT {
+                // DELTON FORK DELTA: tinfo-1
+                &wrapper.clap_plugin_track_info as *const _ as *const c_void
             } else if id == CLAP_EXT_VOICE_INFO {
                 if P::CLAP_POLY_MODULATION_CONFIG.is_some() {
                     &wrapper.clap_plugin_voice_info as *const _ as *const c_void
@@ -4580,7 +4624,6 @@ impl<P: ClapPlugin> Wrapper<P> {
         })
     }
 
-    #[cfg(feature = "editor")]
     unsafe extern "C" fn ext_track_info_changed(plugin: *const clap_plugin) {
         check_null_ptr!((), plugin, unsafe { (*plugin).plugin_data });
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
@@ -4697,7 +4740,6 @@ impl HostExtension for clap_host_gui {
 }
 
 /// `get`.
-#[cfg(feature = "editor")]
 impl HostExtension for clap_host_track_info {
     fn is_complete(&self) -> bool {
         self.get.is_some()

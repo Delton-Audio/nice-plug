@@ -284,6 +284,20 @@ struct Block {
     has_tempo: bool,
     /// DELTON FORK DELTA: mout-2: whether the plugin takes SysEx raw.
     raw_sysex: bool,
+    /// DELTON FORK DELTA: tinfo-1: a bar other than 4/4 from [`BAR_START`].
+    bar: Option<Bar>,
+}
+
+// DELTON FORK DELTA: tinfo-1
+/// Where the process transport says the song is, in bars of `numerator`/4.
+#[derive(Clone, Copy)]
+struct Bar {
+    beats: f64,
+    start: f64,
+    number: i32,
+    numerator: u16,
+    /// Whether the transport has the beats timeline.
+    timeline: bool,
 }
 
 impl Block {
@@ -297,6 +311,7 @@ impl Block {
             playing: true,
             has_tempo: true,
             raw_sysex: false,
+            bar: None,
         }
     }
 }
@@ -545,6 +560,18 @@ fn run_clap(accurate: bool, block: &Block) -> (Vec<Call>, Vec<Vec<f32>>) {
         if !block.has_tempo {
             transport.flags &= !CLAP_TRANSPORT_HAS_TEMPO;
         }
+        // DELTON FORK DELTA: tinfo-1
+        if let Some(bar) = block.bar {
+            use clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR;
+            let fixed = |beats: f64| (beats * CLAP_BEATTIME_FACTOR as f64).round() as i64;
+            transport.song_pos_beats = fixed(bar.beats);
+            transport.bar_start = fixed(bar.start);
+            transport.bar_number = bar.number;
+            transport.tsig_num = bar.numerator;
+            if !bar.timeline {
+                transport.flags &= !CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+            }
+        }
         let mut aux = Port::new(1, block.frames, ramp);
         let buffer = |pointers: *mut *mut f32, channel_count: u32| clap_audio_buffer {
             data32: pointers.cast(),
@@ -780,10 +807,7 @@ fn clap_raw_sysex_is_given_and_sent_piece_by_piece() {
     });
     let (calls, _) = run_clap(false, &raw_block(events.clone()));
     assert_raw_sysex(&calls, &[64, 64, 32]);
-    assert_eq!(
-        column(&calls, |c| c.sysex_overflowed),
-        [false, true, false]
-    );
+    assert_eq!(column(&calls, |c| c.sysex_overflowed), [false, true, false]);
     let (calls, _) = run_clap(true, &raw_block(events));
     assert_raw_sysex(&calls, &[64, 64, 17, 15]);
 }
@@ -1010,6 +1034,78 @@ fn clap_a_stopped_transport_is_the_same_for_every_piece() {
     }
 }
 
+// DELTON FORK DELTA: tinfo-1
+/// 3/4 bars that start at 7, 10, 13 (the meter changed earlier), a block that starts just before
+/// the bar line at 10.
+const AFTER_A_METER_CHANGE: Bar = Bar {
+    beats: 9.999,
+    start: 7.0,
+    number: 5,
+    numerator: 3,
+    timeline: true,
+};
+
+// DELTON FORK DELTA: tinfo-1
+#[test]
+fn clap_pieces_move_on_from_the_hosts_bar_start_and_number() {
+    for accurate in [false, true] {
+        let mut block = Block::of(Vec::new());
+        block.bar = Some(AFTER_A_METER_CHANGE);
+        let (calls, _) = run_clap(accurate, &block);
+        assert_eq!(
+            column(&calls, |c| c.bar_start),
+            [7.0, 10.0, 10.0],
+            "{accurate}"
+        );
+        assert_eq!(column(&calls, |c| c.bar_number), [5, 6, 6], "{accurate}");
+
+        block.bar = Some(Bar {
+            timeline: false,
+            ..AFTER_A_METER_CHANGE
+        });
+        let (calls, _) = run_clap(accurate, &block);
+        assert_eq!(column(&calls, |c| c.bar_start), [-1.0; 3], "{accurate}");
+        assert_eq!(column(&calls, |c| c.bar_number), [-1; 3], "{accurate}");
+
+        // A proxy host's mark for a number it was not told.
+        block.bar = Some(Bar {
+            number: i32::MIN,
+            ..AFTER_A_METER_CHANGE
+        });
+        let (calls, _) = run_clap(accurate, &block);
+        assert_eq!(
+            column(&calls, |c| c.bar_start),
+            [7.0, 10.0, 10.0],
+            "{accurate}"
+        );
+        assert_eq!(column(&calls, |c| c.bar_number), [-1; 3], "{accurate}");
+    }
+}
+
+// DELTON FORK DELTA: tinfo-1
+#[cfg(target_os = "windows")]
+#[test]
+fn vst3_pieces_move_on_from_the_hosts_bar_start() {
+    for accurate in [false, true] {
+        let mut block = Block::of(Vec::new());
+        block.bar = Some(AFTER_A_METER_CHANGE);
+        let (calls, _) = vst3_host::run(accurate, &block);
+        assert_eq!(
+            column(&calls, |c| c.bar_start),
+            [7.0, 10.0, 10.0],
+            "{accurate}"
+        );
+        assert_eq!(column(&calls, |c| c.bar_number), [-1; 3], "{accurate}");
+
+        block.bar = Some(Bar {
+            timeline: false,
+            ..AFTER_A_METER_CHANGE
+        });
+        let (calls, _) = vst3_host::run(accurate, &block);
+        assert_eq!(column(&calls, |c| c.bar_start), [-1.0; 3], "{accurate}");
+    }
+}
+
 /// Each piece follows the transport that describes it: the block's, or the last event before it.
 #[test]
 fn clap_a_transport_event_starts_and_stops_the_position() {
@@ -1061,12 +1157,11 @@ fn clap_a_missing_output_channel_does_not_cost_the_block() {
 mod vst3_host {
     use super::*;
     use ::vst3::Steinberg::Vst::{
-        AudioBusBuffers, AudioBusBuffers__type0, Event as VstEvent, Event__type0, IAudioProcessor,
-        IAudioProcessorTrait, IComponent, IComponentTrait, IEditController, IEditControllerTrait,
-        IEventList, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
-        DataEvent, IParameterChangesTrait, NoteOnEvent, ParameterInfo,
-        ProcessContext as VstContext,
-        ProcessData, ProcessSetup,
+        AudioBusBuffers, AudioBusBuffers__type0, DataEvent, Event as VstEvent, Event__type0,
+        IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, IEditController,
+        IEditControllerTrait, IEventList, IEventListTrait, IParamValueQueue, IParamValueQueueTrait,
+        IParameterChanges, IParameterChangesTrait, NoteOnEvent, ParameterInfo,
+        ProcessContext as VstContext, ProcessData, ProcessSetup,
     };
     use ::vst3::Steinberg::{
         IPluginBaseTrait, IPluginFactory, IPluginFactoryTrait, PClassInfo, int32, kResultFalse,
@@ -1336,10 +1431,18 @@ mod vst3_host {
         context.barPositionMusic = BAR_START;
         context.timeSigNumerator = 4;
         context.timeSigDenominator = 4;
+        // DELTON FORK DELTA: tinfo-1
+        if let Some(bar) = block.bar {
+            context.barPositionMusic = bar.start;
+            context.timeSigNumerator = i32::from(bar.numerator);
+        }
         context.sampleRate = SAMPLE_RATE;
         context.projectTimeSamples = 1000;
-        context.projectTimeMusic = BEATS;
+        context.projectTimeMusic = block.bar.map_or(BEATS, |bar| bar.beats);
         context.tempo = TEMPO;
+        if block.bar.is_some_and(|bar| !bar.timeline) {
+            context.state &= !(1 << 11); // kBarPositionValid
+        }
 
         let mut data: ProcessData = unsafe { std::mem::zeroed() };
         data.numSamples = block.frames as i32;

@@ -54,8 +54,8 @@ pub use crate::params::smoothing::{AtomicF32, Smoothable, Smoother, SmoothingSty
 pub use crate::params::{BoolParam, FloatParam, IntParam, Param, ParamFlags};
 pub use crate::plugin::PluginState;
 pub use crate::plugin::{Plugin, ProcessStatus, TaskExecutor};
-#[cfg(feature = "editor")]
-pub use crate::plugin::{TrackColor, TrackInfo};
+// DELTON FORK DELTA: tinfo-1
+pub use crate::plugin::{PluginLocation, TrackColor, TrackFlags, TrackInfo, TrackInfoSink};
 pub use crate::wrapper::clap::features::ClapFeature;
 pub use crate::wrapper::clap::{ClapPlugin, PolyModulationConfig};
 // DELTON FORK DELTA: hpre-2

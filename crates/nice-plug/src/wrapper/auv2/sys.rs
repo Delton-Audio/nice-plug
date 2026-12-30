@@ -11,10 +11,11 @@ pub(crate) use objc2_audio_toolbox::{
     kAudioUnitErr_FormatNotSupported, kAudioUnitErr_Initialized, kAudioUnitErr_InvalidElement,
     kAudioUnitErr_InvalidParameter, kAudioUnitErr_InvalidProperty,
     kAudioUnitErr_InvalidPropertyValue, kAudioUnitErr_InvalidScope, kAudioUnitErr_NoConnection,
-    kAudioUnitErr_PropertyNotWritable, kAudioUnitErr_TooManyFramesToProcess,
-    kAudioUnitErr_Uninitialized, kAudioUnitGetParameterSelect, kAudioUnitGetPropertyInfoSelect,
-    kAudioUnitGetPropertySelect, kAudioUnitInitializeSelect, kAudioUnitProperty_BypassEffect,
-    kAudioUnitProperty_ClassInfo, kAudioUnitProperty_ClassInfoFromDocument,
+    kAudioUnitErr_PropertyNotInUse, kAudioUnitErr_PropertyNotWritable,
+    kAudioUnitErr_TooManyFramesToProcess, kAudioUnitErr_Uninitialized,
+    kAudioUnitGetParameterSelect, kAudioUnitGetPropertyInfoSelect, kAudioUnitGetPropertySelect,
+    kAudioUnitInitializeSelect, kAudioUnitProperty_BypassEffect, kAudioUnitProperty_ClassInfo,
+    kAudioUnitProperty_ClassInfoFromDocument, kAudioUnitProperty_ContextName,
     kAudioUnitProperty_ElementCount, kAudioUnitProperty_ElementName,
     kAudioUnitProperty_FactoryPresets, kAudioUnitProperty_HostCallbacks,
     kAudioUnitProperty_InPlaceProcessing, kAudioUnitProperty_LastRenderError,
@@ -241,16 +242,16 @@ unsafe impl Sync for UnitHandle {}
 #[cfg(feature = "editor")]
 pub(crate) use objc2_audio_toolbox::{
     kAudioUnitProperty_CocoaUI, AudioComponentDescription, AudioComponentGetDescription,
-    AudioComponentInstanceGetComponent, AudioUnitCocoaViewInfo, AudioUnitEventType,
-    AudioUnitGetProperty, AudioUnitProperty,
+    AudioComponentInstanceGetComponent, AudioUnitCocoaViewInfo, AudioUnitGetProperty,
 };
+// DELTON FORK DELTA: tinfo-1: without an editor too, for the notice of changed parameter values
+pub(crate) use objc2_audio_toolbox::{AudioUnitEventType, AudioUnitProperty};
 // DELTON FORK DELTA: au-2
 #[cfg(feature = "editor")]
 pub(crate) use objc2_core_foundation::{CFURLPathStyle, CFURL};
 
 /// The argument union of [`AudioUnitEvent`].
 // DELTON FORK DELTA: au-2
-#[cfg(feature = "editor")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) union AudioUnitEventArgument {
@@ -260,7 +261,6 @@ pub(crate) union AudioUnitEventArgument {
 
 /// `AudioUnitEvent`, which the generated bindings lack.
 // DELTON FORK DELTA: au-2
-#[cfg(feature = "editor")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct AudioUnitEvent {
@@ -268,7 +268,6 @@ pub(crate) struct AudioUnitEvent {
     pub argument: AudioUnitEventArgument,
 }
 
-#[cfg(feature = "editor")]
 const _: () = assert!(std::mem::size_of::<AudioUnitEvent>() == 32);
 
 /// `Dl_info`, for `dladdr`.
@@ -283,7 +282,6 @@ pub(crate) struct DlInfo {
 }
 
 // DELTON FORK DELTA: au-2
-#[cfg(feature = "editor")]
 unsafe extern "C-unwind" {
     /// `AUEventListenerNotify` (AudioToolbox). A null listener and object tell every listener.
     pub(crate) fn AUEventListenerNotify(

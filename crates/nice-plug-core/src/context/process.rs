@@ -361,6 +361,12 @@ pub enum SendEventError {
     InvalidEvent { midi_output_config: MidiConfig },
 }
 
+// DELTON FORK DELTA: tinfo-1
+/// A private bit of `clap_event_transport::flags` between a plugin that hosts another one of this
+/// library (a hot reload proxy) and that one: the outer host did not say whether it is in its
+/// pre-roll, so the clear CLAP pre-roll flag is not an answer. CLAP has no way to say it.
+pub const CLAP_TRANSPORT_DELTON_NO_PREROLL: u32 = 1 << 31;
+
 /// Information about the plugin's transport. Depending on the plugin API and the host not all
 /// fields may be available.
 #[derive(Debug)]

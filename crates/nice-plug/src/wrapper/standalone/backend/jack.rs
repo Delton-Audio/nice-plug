@@ -152,12 +152,11 @@ impl<P: Plugin> Backend<P> for Jack {
                     transport.time_sig_numerator = Some(bbt.sig_num as i32);
                     transport.time_sig_denominator = Some(bbt.sig_denom as i32);
 
-                    transport.pos_beats = Some(
-                        (bbt.bar as f64 * 4.0)
-                            + (bbt.beat as f64 / bbt.sig_denom as f64 * 4.0)
-                            + (bbt.tick as f64 / bbt.ticks_per_beat),
-                    );
-                    transport.bar_number = Some(bbt.bar as i32);
+                    // DELTON FORK DELTA: tinfo-1
+                    let position = song_position(&bbt);
+                    transport.pos_beats = Some(position.beats);
+                    transport.bar_start_pos_beats = Some(position.bar_start_beats);
+                    transport.bar_number = Some(position.bar_number);
                 }
             }
 
@@ -518,5 +517,59 @@ impl Jack {
         }
 
         Ok(())
+    }
+}
+
+/// A position in the song as [`Transport`] counts it: quarter notes and bars from 0.
+// DELTON FORK DELTA: tinfo-1
+#[derive(Debug, PartialEq)]
+struct SongPosition {
+    beats: f64,
+    bar_start_beats: f64,
+    bar_number: i32,
+}
+
+/// JACK counts bars and beats from 1, and a beat is one of the time signature's, not a quarter
+/// note. The bars before this one are taken to have its time signature.
+// DELTON FORK DELTA: tinfo-1
+fn song_position(bbt: &jack::TransportBBT) -> SongPosition {
+    let quarters_per_beat = 4.0 / f64::from(bbt.sig_denom);
+    let bar = bbt.bar.saturating_sub(1);
+    let bar_start_beats = bar as f64 * f64::from(bbt.sig_num) * quarters_per_beat;
+    let beats_in_bar = bbt.beat.saturating_sub(1) as f64 + bbt.tick as f64 / bbt.ticks_per_beat;
+    SongPosition {
+        beats: bar_start_beats + beats_in_bar * quarters_per_beat,
+        bar_start_beats,
+        bar_number: i32::try_from(bar).unwrap_or(i32::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SongPosition, song_position};
+
+    // DELTON FORK DELTA: tinfo-1
+    #[test]
+    fn bars_and_beats_count_from_zero_in_quarter_notes() {
+        let mut bbt = jack::TransportBBT {
+            bar: 1,
+            beat: 1,
+            tick: 0,
+            sig_num: 4.0,
+            sig_denom: 4.0,
+            ticks_per_beat: 1920.0,
+            bpm: 120.0,
+            bar_start_tick: 0.0,
+        };
+        let at = |beats, bar_start_beats, bar_number| SongPosition {
+            beats,
+            bar_start_beats,
+            bar_number,
+        };
+        assert_eq!(song_position(&bbt), at(0.0, 0.0, 0));
+        // The third bar of 6/8, a tick position halfway through its fourth eighth.
+        (bbt.bar, bbt.beat, bbt.tick) = (3, 4, 960);
+        (bbt.sig_num, bbt.sig_denom) = (6.0, 8.0);
+        assert_eq!(song_position(&bbt), at(7.75, 6.0, 2));
     }
 }

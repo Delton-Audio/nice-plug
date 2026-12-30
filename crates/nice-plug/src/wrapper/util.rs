@@ -1,4 +1,5 @@
 use backtrace::Backtrace;
+use nice_plug_core::context::process::Transport;
 use nice_plug_core::plugin::Plugin;
 use std::cmp;
 use std::marker::PhantomData;
@@ -72,6 +73,20 @@ pub fn strlcpy(dest: &mut [c_char], src: &str) {
     let copy_len = cmp::min(dest.len() - 1, src.len());
     dest[..copy_len].copy_from_slice(&src_bytes_signed[..copy_len]);
     dest[copy_len] = 0;
+}
+
+// DELTON FORK DELTA: tinfo-1
+/// The whole bars from a host's `bar_start` to the bar `transport`'s beat position is in, and the
+/// length of a bar in quarter notes. `None` without all of bar start, position and signature.
+pub(crate) fn whole_bars_since(
+    transport: &Transport,
+    bar_start: Option<f64>,
+) -> Option<(f64, f64)> {
+    let numerator = transport.time_sig_numerator.filter(|n| *n > 0)?;
+    let denominator = transport.time_sig_denominator.filter(|d| *d > 0)?;
+    let length = f64::from(numerator) * 4.0 / f64::from(denominator);
+    let bars = ((transport.pos_beats? - bar_start?) / length).floor();
+    Some((bars, length))
 }
 
 /// Clamp an input event's timing to the buffer length. Emits a debug assertion failure if it was

@@ -6,9 +6,8 @@ use std::sync::Arc;
 mod state;
 pub use state::*;
 
-#[cfg(feature = "editor")]
+// DELTON FORK DELTA: tinfo-1, with or without the editor
 mod track_info;
-#[cfg(feature = "editor")]
 pub use track_info::*;
 
 use crate::{
@@ -278,6 +277,18 @@ pub trait Plugin: Default + Send + 'static {
     /// [`HostNotices::note_names_changed()`]. Defaults to none.
     // DELTON FORK DELTA: keylab-1
     fn note_names(&self) -> Option<Arc<dyn NoteNames>> {
+        None
+    }
+
+    /// Where the plugin takes what the host says about its track (its name, colour and the rest,
+    /// see [`TrackInfo`]) with or without an editor. Asked once by each wrapper that can learn it
+    /// (CLAP, VST3, Audio Units; not the standalone one), right after
+    /// [`note_names()`][Self::note_names()]. The wrapper never locks the plugin to call it: it
+    /// calls on the host's main thread, when what is known changes. The editor hears the same
+    /// through [`Editor::track_info_updated()`][crate::editor::Editor::track_info_updated].
+    /// Defaults to none.
+    // DELTON FORK DELTA: tinfo-1
+    fn track_info_sink(&mut self) -> Option<TrackInfoSink> {
         None
     }
 

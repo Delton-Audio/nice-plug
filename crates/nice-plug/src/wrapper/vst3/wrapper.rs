@@ -2,8 +2,6 @@ use atomic_refcell::AtomicRefMut;
 use nice_plug_core::audio_setup::AuxiliaryBuffers;
 // DELTON FORK DELTA
 use nice_plug_core::context::process::{ParamAutomationPoint, Transport};
-#[cfg(feature = "editor")]
-use nice_plug_core::editor::Editor;
 use nice_plug_core::midi::{Channel, Key, MidiConfig, NoteEvent, VoiceID};
 use nice_plug_core::params::ParamFlags;
 use nice_plug_core::plugin::ProcessStatus;
@@ -59,7 +57,7 @@ use super::util::{
 use crate::util::permit_alloc;
 use crate::wrapper::state;
 use crate::wrapper::util::buffer_management::{BufferManager, ChannelPointers};
-use crate::wrapper::util::{clamp_input_event_timing, process_wrapper};
+use crate::wrapper::util::{clamp_input_event_timing, process_wrapper, whole_bars_since};
 use crate::wrapper::vst3::Vst3Plugin;
 
 #[allow(clippy::unnecessary_cast)]
@@ -2112,16 +2110,18 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
 
                                 #[allow(clippy::unnecessary_cast)]
                                 if context.state & kBarPositionValid as u32 != 0 {
-                                    if elapsed > 0 {
-                                        // The transport object knows how to recompute this from the other information
-                                        transport.bar_start_pos_beats =
-                                            match transport.bar_start_pos_beats() {
-                                                Some(updated) => Some(updated),
-                                                None => Some(context.barPositionMusic),
-                                            };
+                                    // DELTON FORK DELTA: tinfo-1: a later piece moves on from
+                                    // the host's bar start by whole bars
+                                    let bar_start = context.barPositionMusic;
+                                    let bars = if elapsed > 0 {
+                                        whole_bars_since(&transport, Some(bar_start))
                                     } else {
-                                        transport.bar_start_pos_beats = Some(context.barPositionMusic);
-                                    }
+                                        None
+                                    };
+                                    transport.bar_start_pos_beats = Some(
+                                        bar_start
+                                            + bars.map_or(0.0, |(bars, length)| bars * length),
+                                    );
                                 }
                                 #[allow(clippy::unnecessary_cast)]
                                 if context.state & kCycleActive as u32 != 0
@@ -2653,68 +2653,75 @@ impl<P: Vst3Plugin> IInfoListenerTrait for Wrapper<P> {
             "IInfoListener::setChannelContextInfos",
             kResultFalse,
             || {
-                #[cfg(not(feature = "editor"))]
-                {
-                    let _ = list;
-                    return kResultOk;
+                // DELTON FORK DELTA: tinfo-1, with or without the editor
+                use nice_plug_core::plugin::{PluginLocation, TrackColor};
+                use vst3::Steinberg::Vst::{ChannelContext, IAttributeListTrait};
+
+                fn track_color_from_vst3_color(color: u32) -> TrackColor {
+                    TrackColor::new(
+                        ((color >> 16) & 0xFF) as u8,
+                        ((color >> 8) & 0xFF) as u8,
+                        (color & 0xFF) as u8,
+                        ((color >> 24) & 0xFF) as u8,
+                    )
                 }
+                check_null_ptr!(list);
 
-                #[cfg(feature = "editor")]
-                {
-                    use nice_plug_core::plugin::{TrackColor, TrackInfo};
-                    use vst3::Steinberg::Vst::{ChannelContext, IAttributeListTrait};
+                let list = unsafe { ComRef::from_raw(list) };
+                let Some(list) = list else {
+                    return kInvalidArgument;
+                };
 
-                    fn track_color_from_vst3_color(color: u32) -> TrackColor {
-                        TrackColor::new(
-                            ((color >> 16) & 0xFF) as u8,
-                            ((color >> 8) & 0xFF) as u8,
-                            (color & 0xFF) as u8,
-                            ((color >> 24) & 0xFF) as u8,
+                permit_alloc(|| {
+                    // A list holds only what changed, so it is laid over what is known
+                    let mut info = self.inner.current_track_info.borrow().clone();
+
+                    let mut name_buf: String128 = [0; 128];
+                    if unsafe {
+                        list.getString(
+                            ChannelContext::kChannelNameKey,
+                            name_buf.as_mut_ptr(),
+                            mem::size_of::<String128>() as u32,
                         )
+                    } == kResultOk
+                        && let Ok(cstr) = U16CStr::from_slice_truncate(&name_buf)
+                    {
+                        info = info.with_name(Some(cstr.to_string_lossy()));
+                    } // Else if getting the string failed or if there is no null terminator, do nothing with the name.
+
+                    let mut value = 0i64;
+                    if unsafe { list.getInt(ChannelContext::kChannelColorKey, &mut value) }
+                        == kResultOk
+                    {
+                        info = info.with_color(Some(track_color_from_vst3_color(value as u32)));
                     }
-                    check_null_ptr!(list);
+                    if unsafe { list.getInt(ChannelContext::kChannelIndexKey, &mut value) }
+                        == kResultOk
+                    {
+                        info = info.with_channel_index(Some(value));
+                    }
+                    if unsafe { list.getInt(ChannelContext::kChannelPluginLocationKey, &mut value) }
+                        == kResultOk
+                    {
+                        #[allow(clippy::unnecessary_cast)]
+                        // The constants' type differs per platform
+                        let location = {
+                            use ChannelContext::ChannelPluginLocation_ as Location;
+                            [
+                                (Location::kPreVolumeFader as i64, PluginLocation::PreFader),
+                                (Location::kPostVolumeFader as i64, PluginLocation::PostFader),
+                                (Location::kUsedAsPanner as i64, PluginLocation::UsedAsPanner),
+                            ]
+                            .into_iter()
+                            .find_map(|(code, location)| (code == value).then_some(location))
+                        };
+                        info = info.with_location(location);
+                    }
 
-                    let list = unsafe { ComRef::from_raw(list) };
-                    let Some(list) = list else {
-                        return kInvalidArgument;
-                    };
+                    self.inner.publish_track_info(info);
+                });
 
-                    permit_alloc(|| {
-                        let mut current_track_info = self.inner.current_track_info.borrow_mut();
-                        let mut name = current_track_info.name().to_owned();
-                        let mut color = current_track_info.color();
-
-                        let mut name_buf: String128 = [0; 128];
-                        if unsafe {
-                            list.getString(
-                                ChannelContext::kChannelNameKey,
-                                name_buf.as_mut_ptr(),
-                                mem::size_of::<String128>() as u32,
-                            )
-                        } == kResultOk
-                            && let Ok(cstr) = U16CStr::from_slice_truncate(&name_buf)
-                        {
-                            name = cstr.to_string_lossy();
-                        } // Else if getting the string failed or if there is no null terminator, do nothing with the name.
-
-                        let mut color_value = 0i64;
-                        if unsafe {
-                            list.getInt(ChannelContext::kChannelColorKey, &mut color_value)
-                        } == kResultOk
-                        {
-                            color = Some(track_color_from_vst3_color(color_value as u32));
-                        }
-
-                        let track_info = TrackInfo::new(name, color);
-                        *current_track_info = track_info.clone();
-
-                        if let Some(editor) = self.inner.editor.borrow().as_ref() {
-                            editor.lock().track_info_updated(track_info);
-                        }
-                    });
-
-                    kResultOk
-                }
+                kResultOk
             },
         )
     }
