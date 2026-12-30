@@ -918,16 +918,15 @@ fn render_context_observer_hands_the_workgroup_to_process() {
     assert_eq!(size as usize, size_of::<*const c_void>());
     assert_eq!(writable, 0);
 
-    let (status, block) = unit.get::<*const c_void>(
+    let (status, block) = unit.get::<*mut block2::Block<dyn Fn(*const c_void)>>(
         kAudioUnitProperty_RenderContextObserver,
         kAudioUnitScope_Global,
         0,
     );
     assert_eq!(status, 0);
-    assert!(!block.is_null());
-    // SAFETY: The property returns a pointer to a live block, which lives as long as the unit. Its
-    // argument is a pointer to the render context.
-    let block = unsafe { &*(block as *const block2::Block<dyn Fn(*const c_void)>) };
+    // SAFETY: The property hands over a reference to a block whose argument is a pointer to the
+    // render context.
+    let block = unsafe { block2::RcBlock::from_raw(block) }.expect("a block");
 
     let wg = unsafe {
         os_workgroup_interval_create(
@@ -1069,4 +1068,29 @@ fn the_context_name_is_kept_and_told() {
     assert_eq!(set(None), 0);
     assert_eq!(get(), (kAudioUnitErr_PropertyNotInUse, None));
     assert_eq!(told(), [Some("Keys".to_owned()), None]);
+}
+
+// DELTON FORK DELTA: aublock-1
+/// AudioToolbox and the unit give back exactly the references they took: a block released once too
+/// often is freed while the system still holds it.
+#[test]
+fn the_render_context_block_is_released_as_often_as_retained() {
+    let unit = Unit::new();
+    let (status, block) = unit.get::<*mut block2::Block<dyn Fn(*const c_void)>>(
+        kAudioUnitProperty_RenderContextObserver,
+        kAudioUnitScope_Global,
+        0,
+    );
+    assert_eq!(status, 0);
+    // SAFETY: The property hands over a reference.
+    let block = unsafe { block2::RcBlock::from_raw(block) }.expect("a block");
+    let references = || {
+        // SAFETY: The block ABI: the flags follow the class pointer, and hold twice the reference
+        // count in the bits of this mask. `block` keeps it alive.
+        let flags = unsafe { block2::RcBlock::as_ptr(&block).cast::<u32>().add(2).read() };
+        (flags & 0xfffe) / 2
+    };
+    assert_eq!(references(), 3, "ours, the unit's and the system's");
+    drop(unit);
+    assert_eq!(references(), 1, "ours");
 }

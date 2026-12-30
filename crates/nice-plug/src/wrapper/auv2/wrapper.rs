@@ -1984,10 +1984,11 @@ impl<P: AuPlugin> Wrapper<P> {
             }
             Prop::Private => put!(self as *const Self as *const c_void),
             // DELTON FORK DELTA: au-4a
-            // The host copies the block (`Block_copy`), which retains it; our own reference lives as
-            // long as the wrapper, so the block outlives any host that never copies it.
+            // DELTON FORK DELTA: aublock-1: a new reference, which the reader releases. AudioToolbox
+            // reads this at every open into a strong reference, copies the block and releases what it
+            // read; a borrowed pointer was freed under it when the unit was disposed.
             Prop::RenderContextObserver => {
-                put!(RcBlock::as_ptr(&self.render_context_observer.0) as *const c_void)
+                put!(RcBlock::into_raw(self.render_context_observer.0.clone()) as *const c_void)
             }
             // DELTON FORK DELTA: au-4b
             Prop::InstrumentCount => put!(0u32),
